@@ -401,9 +401,19 @@ node scripts/site-crawl.js https://example.com --markdown
 
 # Machine-readable JSON with custom limits
 node scripts/site-crawl.js https://example.com --max-pages 200 --concurrency 6 --delay 50 --json
+
+# Before/after: save a baseline, ship fixes, then see what got fixed and what regressed
+node scripts/site-crawl.js https://example.com --json > crawl-before.json
+node scripts/site-crawl.js https://example.com --baseline crawl-before.json --fail-on regression
 ```
 
-Exit codes: `0` clean crawl (0 critical issues), `1` critical SEO issues found, `2` bad arguments or unreachable/empty sitemap.
+After the sitemap pass it **probes internal links that point outside the sitemap** (up to `--max-link-probes`, default 100, robots.txt honored, each URL requested exactly as linked). That catches broken links to pages the sitemap never listed, links that go through a redirect (`internal_link_redirect`), links to a duplicate URL such as `index.html` whose canonical is a sitemap page (`internal_link_non_canonical`), and real indexable pages the sitemap forgot (`not_in_sitemap`). Links through a redirect or alias still credit the final page, so they do not produce false orphans.
+
+It also audits sitemap `<lastmod>`: missing, not W3C Datetime, in the future, older than the page's own JSON-LD `dateModified` (`stale_lastmod`), or one value shared by ~every entry (`uniform_lastmod`, a build timestamp Google learns to ignore).
+
+`--baseline` matches findings by URL rather than by annotation, so a title that shrinks from 72 to 66 characters is still the same finding, not a fix plus a regression.
+
+Exit codes: `0` clean crawl (0 critical issues), `1` critical SEO issues found, `2` bad arguments or unreachable/empty sitemap. `--fail-on warning` fails on any finding, `--fail-on regression` fails only on findings that are new since `--baseline`, `--fail-on never` always exits 0.
 
 ---
 

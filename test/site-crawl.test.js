@@ -18,6 +18,11 @@ const {
   runSiteCrawl,
   formatTerminal,
   formatMarkdown,
+  diffReports,
+  issueItemKey,
+  exitCodeFor,
+  parseLastmod,
+  extractDateModified,
 } = require("../scripts/site-crawl.js");
 
 const SCRIPT_PATH = path.resolve(__dirname, "../scripts/site-crawl.js");
@@ -105,8 +110,8 @@ test("runSiteCrawl: clean multi-page site with sitemapindex passes with 0 issues
     "https://example.com/sitemap-pages.xml": makeResponse(
       200,
       `<urlset>
-        <url><loc>https://example.com/</loc></url>
-        <url><loc>https://example.com/about</loc></url>
+        <url><loc>https://example.com/</loc><lastmod>2026-11-01</lastmod></url>
+        <url><loc>https://example.com/about</loc><lastmod>2026-11-01</lastmod></url>
       </urlset>`,
     ),
     "https://example.com/": makeResponse(
@@ -133,10 +138,13 @@ test("runSiteCrawl: clean multi-page site with sitemapindex passes with 0 issues
 
   const report = await runSiteCrawl("https://example.com", {
     delayMs: 0,
+    now: Date.parse("2026-11-22T00:00:00Z"),
     fetchImpl: async (url) => routes[url] || makeResponse(404),
   });
 
   assert.equal(report.summary.totalUrlsCrawled, 2);
+  assert.equal(report.summary.lastmodCoveragePct, 100);
+  assert.equal(report.summary.linksProbed, 0);
   assert.equal(report.summary.okPages, 2);
   assert.equal(report.summary.criticalIssueTypes, 0);
   assert.equal(report.summary.warningIssueTypes, 0);
@@ -376,4 +384,389 @@ test("CLI: --help exits 0 and bad arguments exit 2", () => {
     badFlagCode = err.status;
   }
   assert.equal(badFlagCode, 2);
+});
+
+// ---------------------------------------------------------------------------
+// Off-sitemap link probing
+// ---------------------------------------------------------------------------
+
+function probeSiteRoutes() {
+  return {
+    "https://example.com/robots.txt": makeResponse(
+      200,
+      "User-agent: *\nDisallow: /admin\nSitemap: https://example.com/sitemap.xml\n",
+    ),
+    "https://example.com/sitemap.xml": makeResponse(
+      200,
+      `<urlset>
+        <url><loc>https://example.com/</loc><lastmod>2026-11-01</lastmod></url>
+        <url><loc>https://example.com/about</loc><lastmod>2026-11-01</lastmod></url>
+      </urlset>`,
+    ),
+    "https://example.com/": makeResponse(
+      200,
+      makePageHtml({
+        title: "Home Page — Example Technical Site",
+        canonical: "https://example.com/",
+        // /about is only reachable through the /old redirect.
+        links: ["/old", "/missing", "/hidden", "/private", "/admin/panel"],
+      }),
+    ),
+    "https://example.com/about": makeResponse(
+      200,
+      makePageHtml({
+        title: "About Us — Example Technical Site",
+        canonical: "https://example.com/about",
+        links: ["/"],
+      }),
+    ),
+    "https://example.com/old": makeResponse(301, "", { location: "/about" }),
+    "https://example.com/hidden": makeResponse(200, makePageHtml({ canonical: "https://example.com/hidden" }), {
+      "content-type": "text/html",
+    }),
+    "https://example.com/private": makeResponse(
+      200,
+      makePageHtml({ robots: "noindex, follow", canonical: "https://example.com/private" }),
+      { "content-type": "text/html" },
+    ),
+  };
+}
+
+test("runSiteCrawl: probes off-sitemap links for broken targets, redirects, and sitemap gaps", async () => {
+  const routes = probeSiteRoutes();
+  const fetched = [];
+  const report = await runSiteCrawl("https://example.com", {
+    delayMs: 0,
+    now: Date.parse("2026-11-22T00:00:00Z"),
+    fetchImpl: async (url) => {
+      fetched.push(url);
+      return routes[url] || makeResponse(404);
+    },
+  });
+  const byId = new Map(report.issues.map((i) => [i.id, i]));
+
+  // /missing is not in the sitemap; before probing it was invisible.
+  assert.ok(byId.has("broken_internal_link"));
+  assert.ok(byId.get("broken_internal_link").urls.some((u) => u.includes("https://example.com/missing")));
+
+  // /hidden is a real indexable page the sitemap forgot; /private is noindex, so not flagged.
+  assert.deepEqual(byId.get("not_in_sitemap").urls, ["https://example.com/hidden"]);
+  assert.equal(report.summary.notInSitemap, 1);
+
+  // The link to /old redirects; flag it, and credit /about with the inbound link.
+  assert.ok(
+    byId.get("internal_link_redirect").urls[0].includes("https://example.com/old (301 to https://example.com/about)"),
+  );
+  assert.ok(!byId.has("orphan_page"), "redirected link must still count as inbound for its target");
+
+  // robots-disallowed links are never fetched.
+  assert.ok(!fetched.includes("https://example.com/admin/panel"));
+  assert.equal(report.summary.linksProbed, 4);
+});
+
+test("runSiteCrawl: a link to /docs/ is not blamed for the site's /docs -> /docs/ slash redirect", async () => {
+  // Regression from the brokenbranch.dev dogfood: hrefs were stored as
+  // slash-stripped graph keys, so the probe requested /pcf for href="/pcf/",
+  // hit the 308, and reported 16 correct links as redirects.
+  const fetched = [];
+  const routes = {
+    "https://example.com/robots.txt": makeResponse(200, "User-agent: *\nAllow: /\n"),
+    "https://example.com/sitemap.xml": makeResponse(
+      200,
+      `<urlset>
+        <url><loc>https://example.com/</loc><lastmod>2026-11-01</lastmod></url>
+        <url><loc>https://example.com/guide</loc><lastmod>2026-11-01</lastmod></url>
+      </urlset>`,
+    ),
+    "https://example.com/": makeResponse(
+      200,
+      makePageHtml({ canonical: "https://example.com/", links: ["/docs/", "/guide/", "/legacy"] }),
+    ),
+    "https://example.com/guide": makeResponse(308, "", { location: "/guide/" }),
+    "https://example.com/guide/": makeResponse(
+      200,
+      makePageHtml({ title: "Guide — Example Technical Site", canonical: "https://example.com/guide/", links: ["/"] }),
+    ),
+    "https://example.com/docs": makeResponse(308, "", { location: "/docs/" }),
+    "https://example.com/docs/": makeResponse(200, makePageHtml({ canonical: "https://example.com/docs/" }), {
+      "content-type": "text/html",
+    }),
+    "https://example.com/legacy": makeResponse(308, "", { location: "/legacy/" }),
+    "https://example.com/legacy/": makeResponse(200, makePageHtml({ canonical: "https://example.com/legacy/" }), {
+      "content-type": "text/html",
+    }),
+  };
+  const report = await runSiteCrawl("https://example.com", {
+    delayMs: 0,
+    now: Date.parse("2026-11-22T00:00:00Z"),
+    fetchImpl: async (url) => {
+      fetched.push(url);
+      return routes[url] || makeResponse(404);
+    },
+  });
+  const byId = new Map(report.issues.map((i) => [i.id, i]));
+  assert.ok(fetched.includes("https://example.com/docs/"), "probe must request the href exactly as linked");
+  assert.ok(!fetched.includes("https://example.com/docs"));
+  // Only /legacy (linked without its slash) is a real redirecting link.
+  assert.deepEqual(byId.get("internal_link_redirect").urls, [
+    "https://example.com/ -> https://example.com/legacy (308 to https://example.com/legacy/)",
+  ]);
+  assert.deepEqual(byId.get("not_in_sitemap").urls.sort(), ["https://example.com/docs/", "https://example.com/legacy/"]);
+});
+
+test("runSiteCrawl: a link to index.html whose canonical is a sitemap page is a duplicate, not a sitemap gap", async () => {
+  // Second brokenbranch.dev dogfood false alarm: /labs/microtubule/index.html
+  // was reported not_in_sitemap although it canonicalizes to /labs/microtubule/.
+  const routes = {
+    "https://example.com/robots.txt": makeResponse(200, "User-agent: *\nAllow: /\n"),
+    "https://example.com/sitemap.xml": makeResponse(
+      200,
+      `<urlset>
+        <url><loc>https://example.com/</loc><lastmod>2026-11-01</lastmod></url>
+        <url><loc>https://example.com/lab/</loc><lastmod>2026-11-01</lastmod></url>
+      </urlset>`,
+    ),
+    "https://example.com/": makeResponse(
+      200,
+      makePageHtml({ canonical: "https://example.com/", links: ["/lab/index.html"] }),
+    ),
+    "https://example.com/lab/": makeResponse(
+      200,
+      makePageHtml({ title: "Lab — Example Technical Site", canonical: "https://example.com/lab/", links: ["/"] }),
+    ),
+    "https://example.com/lab/index.html": makeResponse(
+      200,
+      makePageHtml({ title: "Lab — Example Technical Site", canonical: "https://example.com/lab/", links: ["/"] }),
+      { "content-type": "text/html; charset=utf-8" },
+    ),
+  };
+  const report = await runSiteCrawl("https://example.com", {
+    delayMs: 0,
+    now: Date.parse("2026-11-22T00:00:00Z"),
+    fetchImpl: async (url) => routes[url] || makeResponse(404),
+  });
+  const byId = new Map(report.issues.map((i) => [i.id, i]));
+  assert.ok(!byId.has("not_in_sitemap"), "an alias of a sitemap page is not a sitemap gap");
+  assert.deepEqual(byId.get("internal_link_non_canonical").urls, [
+    "https://example.com/ -> https://example.com/lab/index.html (canonical is https://example.com/lab/)",
+  ]);
+  assert.ok(!byId.has("orphan_page"), "the alias link still credits the canonical page");
+});
+
+test("runSiteCrawl: --max-link-probes caps probing and 0 disables it", async () => {
+  const routes = probeSiteRoutes();
+  const off = await runSiteCrawl("https://example.com", {
+    delayMs: 0,
+    maxLinkProbes: 0,
+    fetchImpl: async (url) => routes[url] || makeResponse(404),
+  });
+  const offIds = new Set(off.issues.map((i) => i.id));
+  assert.equal(off.summary.linksProbed, 0);
+  assert.ok(!offIds.has("broken_internal_link"));
+  assert.ok(!offIds.has("not_in_sitemap"));
+
+  const capped = await runSiteCrawl("https://example.com", {
+    delayMs: 0,
+    maxLinkProbes: 2,
+    fetchImpl: async (url) => routes[url] || makeResponse(404),
+  });
+  assert.equal(capped.summary.linksProbed, 2);
+  assert.equal(capped.summary.linkProbesSkipped, 2);
+  assert.ok(formatTerminal(capped).includes("raise --max-link-probes"));
+});
+
+// ---------------------------------------------------------------------------
+// Sitemap <lastmod> hygiene
+// ---------------------------------------------------------------------------
+
+test("extractSitemapXml: keeps each <lastmod> attached to its own <loc>", () => {
+  const parsed = extractSitemapXml(`<urlset>
+    <url><loc>https://example.com/a</loc><lastmod>2026-01-02</lastmod></url>
+    <url><loc>https://example.com/b</loc></url>
+    <url><loc><![CDATA[https://example.com/c]]></loc><lastmod>2026-03-04T05:06:07+00:00</lastmod></url>
+  </urlset>`);
+  assert.deepEqual(parsed.entries, [
+    { loc: "https://example.com/a", lastmod: "2026-01-02" },
+    { loc: "https://example.com/b", lastmod: null },
+    { loc: "https://example.com/c", lastmod: "2026-03-04T05:06:07+00:00" },
+  ]);
+  assert.deepEqual(parsed.locs, ["https://example.com/a", "https://example.com/b", "https://example.com/c"]);
+});
+
+test("parseLastmod / extractDateModified: W3C Datetime only, newest dateModified wins", () => {
+  assert.ok(parseLastmod("2026-11-22") !== null);
+  assert.ok(parseLastmod("2026-11") !== null);
+  assert.ok(parseLastmod("2026-11-22T10:00:00Z") !== null);
+  assert.equal(parseLastmod("2026-11-22T10:00:00"), null, "date-time without a timezone is not W3C Datetime");
+  assert.equal(parseLastmod("22/11/2026"), null);
+  assert.equal(parseLastmod("Nov 22 2026"), null);
+  assert.equal(parseLastmod(""), null);
+
+  const html =
+    '<script type="application/ld+json">{"@graph":[{"@type":"WebPage","dateModified":"2026-01-01"},{"@type":"Article","dateModified":"2026-05-05"}]}</script>';
+  assert.equal(extractDateModified(html).raw, "2026-05-05");
+  assert.equal(extractDateModified("<p>no schema</p>"), null);
+});
+
+test("runSiteCrawl: flags missing, invalid, future, and stale sitemap lastmod", async () => {
+  const article = (dateModified) => ({ ...VALID_ARTICLE_SCHEMA, dateModified });
+  const page = (path, schema) =>
+    makeResponse(
+      200,
+      makePageHtml({
+        title: `Page ${path} — Example Technical Site`,
+        canonical: `https://example.com${path}`,
+        links: ["/", "/missing-lastmod", "/bad", "/future", "/stale"],
+        schema,
+      }),
+    );
+  const routes = {
+    "https://example.com/robots.txt": makeResponse(200, "User-agent: *\nAllow: /\n"),
+    "https://example.com/sitemap.xml": makeResponse(
+      200,
+      `<urlset>
+        <url><loc>https://example.com/</loc><lastmod>2026-11-01</lastmod></url>
+        <url><loc>https://example.com/missing-lastmod</loc></url>
+        <url><loc>https://example.com/bad</loc><lastmod>11/01/2026</lastmod></url>
+        <url><loc>https://example.com/future</loc><lastmod>2027-06-01</lastmod></url>
+        <url><loc>https://example.com/stale</loc><lastmod>2026-01-01</lastmod></url>
+      </urlset>`,
+    ),
+    "https://example.com/": page("/", article("2026-11-01")),
+    "https://example.com/missing-lastmod": page("/missing-lastmod", article("2026-11-01")),
+    "https://example.com/bad": page("/bad", article("2026-11-01")),
+    "https://example.com/future": page("/future", article("2026-11-01")),
+    "https://example.com/stale": page("/stale", article("2026-10-15T12:00:00Z")),
+  };
+  const report = await runSiteCrawl("https://example.com", {
+    delayMs: 0,
+    now: Date.parse("2026-11-22T00:00:00Z"),
+    fetchImpl: async (url) => routes[url] || makeResponse(404),
+  });
+  const byId = new Map(report.issues.map((i) => [i.id, i]));
+  assert.deepEqual(byId.get("missing_lastmod").urls, ["https://example.com/missing-lastmod"]);
+  assert.ok(byId.get("invalid_lastmod").urls[0].startsWith("https://example.com/bad"));
+  assert.ok(byId.get("future_lastmod").urls[0].startsWith("https://example.com/future"));
+  assert.deepEqual(byId.get("stale_lastmod").urls, [
+    "https://example.com/stale (lastmod=2026-01-01, dateModified=2026-10-15T12:00:00Z)",
+  ]);
+  assert.equal(report.summary.lastmodCoveragePct, 80);
+  assert.ok(!byId.has("uniform_lastmod"), "5 pages is below the uniform-lastmod floor");
+});
+
+test("runSiteCrawl: flags a sitemap where every lastmod is one build timestamp", async () => {
+  const paths = Array.from({ length: 12 }, (_, i) => (i === 0 ? "/" : `/p${i}`));
+  const routes = {
+    "https://example.com/robots.txt": makeResponse(200, "User-agent: *\nAllow: /\n"),
+    "https://example.com/sitemap.xml": makeResponse(
+      200,
+      `<urlset>${paths
+        .map((p) => `<url><loc>https://example.com${p}</loc><lastmod>2026-11-20T08:00:00Z</lastmod></url>`)
+        .join("")}</urlset>`,
+    ),
+  };
+  for (const p of paths) {
+    routes[`https://example.com${p}`] = makeResponse(
+      200,
+      makePageHtml({ title: `Page ${p} — Example Technical Site`, canonical: `https://example.com${p}`, links: paths }),
+    );
+  }
+  const report = await runSiteCrawl("https://example.com", {
+    delayMs: 0,
+    now: Date.parse("2026-11-22T00:00:00Z"),
+    fetchImpl: async (url) => routes[url] || makeResponse(404),
+  });
+  const uniform = report.issues.find((i) => i.id === "uniform_lastmod");
+  assert.ok(uniform, "expected uniform_lastmod");
+  assert.equal(uniform.urls[0], "12 of 12 pages share lastmod=2026-11-20T08:00:00Z");
+});
+
+// ---------------------------------------------------------------------------
+// Baseline diff & --fail-on
+// ---------------------------------------------------------------------------
+
+function fakeReport(issues, origin = "https://example.com") {
+  return {
+    summary: {
+      origin,
+      criticalIssueTypes: issues.filter((i) => i.severity === "critical").length,
+    },
+    issues: issues.map((i) => ({ count: i.urls.length, message: i.id, ...i })),
+  };
+}
+
+test("diffReports: separates fixed, new, and unchanged findings with stable item keys", () => {
+  const before = fakeReport([
+    { severity: "critical", id: "client_shell", urls: ["https://example.com/app"] },
+    {
+      severity: "warning",
+      id: "long_title",
+      urls: ["https://example.com/a (72 chars)", "https://example.com/b (64 chars)"],
+    },
+    { severity: "warning", id: "orphan_page", urls: ["https://example.com/lonely"] },
+  ]);
+  const after = fakeReport([
+    // /a is still too long but by a different amount: same finding, not "new".
+    { severity: "warning", id: "long_title", urls: ["https://example.com/a (66 chars)"] },
+    {
+      severity: "critical",
+      id: "broken_internal_link",
+      urls: ["https://example.com/ -> https://example.com/gone (HTTP 404)"],
+    },
+  ]);
+  const diff = diffReports(before, after);
+  assert.equal(diff.persisting, 1);
+  assert.deepEqual(diff.resolved.map((r) => `${r.id}:${r.item}`).sort(), [
+    "client_shell:https://example.com/app",
+    "long_title:https://example.com/b (64 chars)",
+    "orphan_page:https://example.com/lonely",
+  ]);
+  assert.deepEqual(
+    diff.introduced.map((r) => r.id),
+    ["broken_internal_link"],
+  );
+  assert.equal(diff.newCritical, 1);
+  assert.equal(diff.sameOrigin, true);
+
+  assert.equal(issueItemKey("https://example.com/a (72 chars)"), "https://example.com/a");
+  assert.equal(
+    issueItemKey("https://example.com/x -> https://example.com/y (HTTP 404)"),
+    "https://example.com/x -> https://example.com/y",
+  );
+
+  const withDiff = { ...after, summary: { ...after.summary, totalUrlsCrawled: 1, okPages: 1 }, diff };
+  assert.ok(formatTerminal(withDiff).includes("3 resolved, 1 new (1 critical), 1 unchanged"));
+  assert.ok(formatMarkdown(withDiff).includes("## Changes since baseline"));
+
+  assert.throws(() => diffReports({ summary: {} }, after), /baseline is not a site-crawl --json report/);
+  assert.equal(diffReports(fakeReport([], "https://other.dev"), after).sameOrigin, false);
+});
+
+test("exitCodeFor: critical (default), warning, regression, never", () => {
+  const warnOnly = fakeReport([{ severity: "warning", id: "long_title", urls: ["https://example.com/a (70 chars)"] }]);
+  const crit = fakeReport([{ severity: "critical", id: "missing_title", urls: ["https://example.com/a"] }]);
+  assert.equal(exitCodeFor(warnOnly), 0);
+  assert.equal(exitCodeFor(crit), 1);
+  assert.equal(exitCodeFor(warnOnly, "warning"), 1);
+  assert.equal(exitCodeFor(fakeReport([]), "warning"), 0);
+  assert.equal(exitCodeFor(crit, "never"), 0);
+
+  // regression: an unchanged critical is not a regression; a new warning is.
+  assert.equal(exitCodeFor({ ...crit, diff: diffReports(crit, crit) }, "regression"), 0);
+  assert.equal(exitCodeFor({ ...warnOnly, diff: diffReports(fakeReport([]), warnOnly) }, "regression"), 1);
+});
+
+test("CLI: --fail-on validation and --baseline errors exit 2", () => {
+  const run = (args) => {
+    try {
+      execFileSync(process.execPath, [SCRIPT_PATH, ...args], { stdio: "pipe" });
+      return 0;
+    } catch (err) {
+      return err.status;
+    }
+  };
+  assert.equal(run(["https://example.com", "--fail-on", "sometimes"]), 2);
+  assert.equal(run(["https://example.com", "--fail-on", "regression"]), 2);
+  assert.equal(run(["https://example.com", "--baseline", path.join(__dirname, "does-not-exist.json")]), 2);
+  assert.equal(run(["https://example.com", "--max-link-probes", "-1"]), 2);
 });

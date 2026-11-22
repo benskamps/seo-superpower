@@ -18,6 +18,11 @@
  *   - Open Graph (og:title, og:description, og:image) gaps
  *   - Per-page JSON-LD schema validation (reuses scripts/schema-check.js)
  *   - Internal link graph: orphan sitemap pages (0 inbound links) & broken internal links
+ *   - Off-sitemap link probes: broken targets, redirecting links, links to duplicate
+ *     URLs (index.html aliases), and indexable pages missing from the sitemap
+ *   - Sitemap <lastmod>: missing / invalid / future / older than JSON-LD dateModified /
+ *     one build timestamp on every entry
+ *   - --baseline diff against an earlier --json report (fixed / new / unchanged)
  *
  * Usage:
  *   node scripts/site-crawl.js <url> [options]
@@ -29,6 +34,9 @@
  *     --user-agent <ua>     Custom User-Agent (default: seo-superpower-crawler/0.6)
  *     --markdown            Render GitHub-flavored Markdown audit report
  *     --json                Render machine-readable JSON report
+ *     --max-link-probes <n> Off-sitemap internal links to check (default: 100; 0 disables)
+ *     --baseline <file>     Diff against an earlier --json report (fixed / new findings)
+ *     --fail-on <mode>      critical (default) | warning | regression | never
  *     --help, -h            Print usage
  *
  * Exit codes:
@@ -46,6 +54,10 @@ const DEFAULT_CONCURRENCY = 4;
 const DEFAULT_DELAY_MS = 100;
 const DEFAULT_TIMEOUT_MS = 10000;
 const MAX_REDIRECT_HOPS = 5;
+const DEFAULT_MAX_LINK_PROBES = 100;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const UNIFORM_LASTMOD_MIN_URLS = 10;
+const UNIFORM_LASTMOD_SHARE = 0.9;
 
 const TITLE_MIN = 20;
 const TITLE_MAX = 60;
@@ -122,6 +134,16 @@ function normalizeGraphKey(rawUrl) {
   }
 }
 
+function sameUrlString(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    u.hash = "";
+    return u.toString();
+  } catch {
+    return String(rawUrl || "").trim();
+  }
+}
+
 function isSameHost(urlA, urlB) {
   try {
     const a = new URL(urlA);
@@ -145,14 +167,71 @@ function extractSitemapXml(xmlText) {
   if (!isIndex && !isUrlset) {
     return { kind: "invalid", locs: [] };
   }
+  const unwrap = (s) => decodeEntities(String(s).replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")).trim();
   const locs = [];
-  const re = /<loc\b[^>]*>([\s\S]*?)<\/loc>/gi;
-  let m;
-  while ((m = re.exec(xmlText)) !== null) {
-    const raw = decodeEntities(m[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")).trim();
-    if (raw) locs.push(raw);
+  const entries = [];
+  // Walk each <url>/<sitemap> block so <lastmod> stays attached to its own <loc>.
+  const blockRe = isIndex ? /<sitemap\b[^>]*>([\s\S]*?)<\/sitemap>/gi : /<url\b[^>]*>([\s\S]*?)<\/url>/gi;
+  let b;
+  while ((b = blockRe.exec(xmlText)) !== null) {
+    const locMatch = b[1].match(/<loc\b[^>]*>([\s\S]*?)<\/loc>/i);
+    if (!locMatch) continue;
+    const loc = unwrap(locMatch[1]);
+    if (!loc) continue;
+    const lastmodMatch = b[1].match(/<lastmod\b[^>]*>([\s\S]*?)<\/lastmod>/i);
+    locs.push(loc);
+    entries.push({ loc, lastmod: lastmodMatch ? unwrap(lastmodMatch[1]) : null });
   }
-  return { kind: isIndex ? "index" : "urlset", locs };
+  if (entries.length === 0) {
+    // Fallback for malformed sitemaps that put bare <loc> elements in the root.
+    const re = /<loc\b[^>]*>([\s\S]*?)<\/loc>/gi;
+    let m;
+    while ((m = re.exec(xmlText)) !== null) {
+      const raw = unwrap(m[1]);
+      if (raw) {
+        locs.push(raw);
+        entries.push({ loc: raw, lastmod: null });
+      }
+    }
+  }
+  return { kind: isIndex ? "index" : "urlset", locs, entries };
+}
+
+// W3C Datetime (the sitemap protocol's lastmod format): YYYY, YYYY-MM, YYYY-MM-DD,
+// or a full date-time with a timezone designator.
+const W3C_DATETIME_RE =
+  /^\d{4}(?:-\d{2}(?:-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?)?)?$/;
+
+function parseLastmod(raw) {
+  if (!raw || !W3C_DATETIME_RE.test(raw)) return null;
+  const t = Date.parse(raw.length === 4 ? `${raw}-01-01` : raw.length === 7 ? `${raw}-01` : raw);
+  return Number.isFinite(t) ? t : null;
+}
+
+// Pull the newest JSON-LD dateModified value from a page (any node, any depth).
+function extractDateModified(html) {
+  let newest = null;
+  const re = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let m;
+  const visit = (node) => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) return node.forEach(visit);
+    if (typeof node.dateModified === "string") {
+      const t = Date.parse(node.dateModified);
+      if (Number.isFinite(t) && (newest === null || t > newest.time)) {
+        newest = { raw: node.dateModified, time: t };
+      }
+    }
+    for (const v of Object.values(node)) visit(v);
+  };
+  while ((m = re.exec(html)) !== null) {
+    try {
+      visit(JSON.parse(m[1]));
+    } catch {
+      // invalid JSON-LD is reported by schema-check; ignore here
+    }
+  }
+  return newest;
 }
 
 // ---------------------------------------------------------------------------
@@ -235,11 +314,13 @@ function analyzePageHtml(html, pageUrl) {
       errors: res.errors || [],
       warnings: res.warnings || [],
       hasDateModified: /"dateModified"\s*:/i.test(source),
+      dateModified: extractDateModified(source),
     };
   }
 
   // Internal links (same host)
   const internalLinks = new Set();
+  const internalLinkHrefs = Object.create(null);
   const aRe = /<a\b[^>]*>/gi;
   let am;
   while ((am = aRe.exec(source)) !== null) {
@@ -253,7 +334,15 @@ function analyzePageHtml(html, pageUrl) {
       if (resolved.protocol !== "http:" && resolved.protocol !== "https:") continue;
       if (!isSameHost(resolved.toString(), pageUrl)) continue;
       if (STATIC_EXT_RE.test(resolved.pathname)) continue;
-      internalLinks.add(normalizeGraphKey(resolved.toString()));
+      const key = normalizeGraphKey(resolved.toString());
+      internalLinks.add(key);
+      // Keep the URL exactly as linked (trailing slash included): probing the
+      // normalized key instead would request /pcf for an href of /pcf/ and
+      // report the site's own slash redirect as a bad link.
+      if (!(key in internalLinkHrefs)) {
+        resolved.hash = "";
+        internalLinkHrefs[key] = resolved.toString();
+      }
     } catch {
       // ignore malformed href
     }
@@ -279,6 +368,7 @@ function analyzePageHtml(html, pageUrl) {
     },
     schema,
     internalLinks: [...internalLinks],
+    internalLinkHrefs,
   };
 }
 
@@ -402,6 +492,7 @@ async function discoverSitemapUrls(origin, explicitSitemap, { fetchImpl, userAge
   const visitedSitemaps = new Set();
   const discoveredUrls = [];
   const seenUrls = new Set();
+  const lastmodByUrl = new Map();
   const sitemapErrors = [];
 
   async function loadSitemap(smUrl, depth) {
@@ -420,11 +511,12 @@ async function discoverSitemapUrls(origin, explicitSitemap, { fetchImpl, userAge
         await loadSitemap(child, depth + 1);
       }
     } else if (parsed.kind === "urlset") {
-      for (const loc of parsed.locs) {
+      for (const { loc, lastmod } of parsed.entries) {
         if (discoveredUrls.length >= maxPages) break;
         if (!seenUrls.has(loc)) {
           seenUrls.add(loc);
           discoveredUrls.push(loc);
+          lastmodByUrl.set(loc, lastmod);
         }
       }
     } else {
@@ -442,6 +534,7 @@ async function discoverSitemapUrls(origin, explicitSitemap, { fetchImpl, userAge
     robotsFound: robotsFetch.ok,
     sitemapsChecked: [...visitedSitemaps],
     urls: discoveredUrls,
+    lastmodByUrl,
     sitemapErrors,
   };
 }
@@ -597,32 +690,139 @@ function aggregateFindings(pages, siteMeta) {
     }
   }
 
-  // Internal link graph: inbound counts & broken internal links (HTML pages only)
-  const inboundCount = new Map();
+  // Off-sitemap link probes (phase 2) feed the same status/redirect maps.
+  const probeData = siteMeta.linkProbes || { results: [], skipped: 0, robotsSkipped: 0 };
+  const redirectByKey = new Map(); // link key -> { finalKey, finalUrl, status }
+  for (const p of pages) {
+    if (p.redirected && p.finalUrl && !p.blockedByRobots) {
+      const first = p.redirectChain && p.redirectChain[0];
+      redirectByKey.set(normalizeGraphKey(p.url), {
+        href: sameUrlString(p.url),
+        finalKey: normalizeGraphKey(p.finalUrl),
+        finalUrl: p.finalUrl,
+        status: first ? first.status : 301,
+      });
+    }
+  }
+  const sitemapPageKeys = new Set();
   for (const p of pages) {
     if (!p.blockedByRobots && !p.isNonHtml && p.status >= 200 && p.status < 300) {
-      inboundCount.set(normalizeGraphKey(p.finalUrl || p.url), 0);
+      sitemapPageKeys.add(normalizeGraphKey(p.finalUrl || p.url));
+    }
+  }
+  const notInSitemapUrls = [];
+  const aliasByKey = new Map(); // link key -> canonical sitemap page it duplicates
+  for (const probe of probeData.results) {
+    const key = normalizeGraphKey(probe.url);
+    statusByKey.set(key, probe.status);
+    if (probe.redirected && probe.finalUrl) {
+      const first = probe.redirectChain && probe.redirectChain[0];
+      redirectByKey.set(key, {
+        href: sameUrlString(probe.url),
+        finalKey: normalizeGraphKey(probe.finalUrl),
+        finalUrl: probe.finalUrl,
+        status: first ? first.status : 301,
+      });
+    }
+    const finalKey = normalizeGraphKey(probe.finalUrl || probe.url);
+    const canonicalKey = probe.canonical ? normalizeGraphKey(probe.canonical) : null;
+    const isOk = probe.status >= 200 && probe.status < 300 && !probe.isNonHtml;
+    if (isOk && canonicalKey && canonicalKey !== finalKey && sitemapPageKeys.has(canonicalKey)) {
+      // e.g. /labs/x/index.html canonicalizing to /labs/x/ (which IS in the
+      // sitemap): not a sitemap gap, just a link to a duplicate URL.
+      aliasByKey.set(key, { canonicalKey, canonical: probe.canonical, href: sameUrlString(probe.url) });
+    } else if (isOk && !probe.noindex && !sitemapPageKeys.has(finalKey) && !(canonicalKey && sitemapPageKeys.has(canonicalKey))) {
+      notInSitemapUrls.push(probe.finalUrl || probe.url);
     }
   }
 
+  // Internal link graph: inbound counts & broken internal links (HTML pages only)
+  const inboundCount = new Map();
+  for (const key of sitemapPageKeys) inboundCount.set(key, 0);
+
   const brokenInternalLinks = [];
   const brokenLinkSeen = new Set();
+  const redirectingLinks = [];
+  const redirectLinkSeen = new Set();
+  const nonCanonicalLinks = [];
+  const aliasLinkSeen = new Set();
 
   for (const p of pages) {
     if (!p.analysis || !Array.isArray(p.analysis.internalLinks)) continue;
     const sourceKey = normalizeGraphKey(p.finalUrl || p.url);
-    for (const targetKey of p.analysis.internalLinks) {
+    for (const linkKey of p.analysis.internalLinks) {
+      // A link to a redirecting URL still delivers its visitor to the final page,
+      // so inbound credit goes to the redirect target (avoids false orphans).
+      const redirect = redirectByKey.get(linkKey);
+      const alias = aliasByKey.get(linkKey);
+      const targetKey = redirect ? redirect.finalKey : alias ? alias.canonicalKey : linkKey;
       if (targetKey === sourceKey) continue; // self-link doesn't count as inbound
       if (inboundCount.has(targetKey)) {
         inboundCount.set(targetKey, inboundCount.get(targetKey) + 1);
       }
-      const targetStatus = statusByKey.get(targetKey);
+      if (alias) {
+        const pair = `${p.url} -> ${p.analysis.internalLinkHrefs ? p.analysis.internalLinkHrefs[linkKey] || linkKey : linkKey}`;
+        if (!aliasLinkSeen.has(pair)) {
+          aliasLinkSeen.add(pair);
+          nonCanonicalLinks.push(`${pair} (canonical is ${alias.canonical})`);
+        }
+      }
+      // Only blame the link when it uses the exact redirecting form: a page
+      // linking /pcf/ is not at fault because /pcf redirects to /pcf/.
+      const linkedHref = p.analysis.internalLinkHrefs ? p.analysis.internalLinkHrefs[linkKey] : undefined;
+      if (redirect && (linkedHref === undefined || sameUrlString(linkedHref) === redirect.href)) {
+        const pair = `${p.url} -> ${linkedHref || linkKey}`;
+        if (!redirectLinkSeen.has(pair)) {
+          redirectLinkSeen.add(pair);
+          redirectingLinks.push(`${pair} (${redirect.status} to ${redirect.finalUrl})`);
+        }
+      }
+      const targetStatus = statusByKey.get(linkKey);
       if (targetStatus !== undefined && (targetStatus === 0 || targetStatus >= 400)) {
-        const pair = `${p.url} -> ${targetKey}`;
+        const pair = `${p.url} -> ${linkKey}`;
         if (!brokenLinkSeen.has(pair)) {
           brokenLinkSeen.add(pair);
           brokenInternalLinks.push(`${pair} (HTTP ${targetStatus})`);
         }
+      }
+    }
+  }
+
+  // Sitemap <lastmod> hygiene (HTML 200 pages only)
+  const now = Number.isFinite(siteMeta.now) ? siteMeta.now : Date.now();
+  const missingLastmodUrls = [];
+  const invalidLastmodUrls = [];
+  const futureLastmodUrls = [];
+  const staleLastmodUrls = [];
+  const lastmodValues = new Map();
+  let lastmodPages = 0;
+  for (const p of pages) {
+    if (p.blockedByRobots || p.isNonHtml || !(p.status >= 200 && p.status < 300) || !p.analysis) continue;
+    lastmodPages++;
+    if (!p.lastmod) {
+      missingLastmodUrls.push(p.url);
+      continue;
+    }
+    lastmodValues.set(p.lastmod, (lastmodValues.get(p.lastmod) || 0) + 1);
+    const lm = parseLastmod(p.lastmod);
+    if (lm === null) {
+      invalidLastmodUrls.push(`${p.url} (lastmod="${p.lastmod}")`);
+      continue;
+    }
+    if (lm > now + DAY_MS) {
+      futureLastmodUrls.push(`${p.url} (lastmod=${p.lastmod})`);
+    }
+    const dm = p.analysis.schema && p.analysis.schema.dateModified;
+    if (dm && dm.time - lm > DAY_MS) {
+      staleLastmodUrls.push(`${p.url} (lastmod=${p.lastmod}, dateModified=${dm.raw})`);
+    }
+  }
+  let uniformLastmod = null;
+  const datedCount = lastmodPages - missingLastmodUrls.length;
+  if (datedCount >= UNIFORM_LASTMOD_MIN_URLS) {
+    for (const [value, count] of lastmodValues.entries()) {
+      if (count / datedCount >= UNIFORM_LASTMOD_SHARE) {
+        uniformLastmod = `${count} of ${datedCount} pages share lastmod=${value}`;
       }
     }
   }
@@ -687,6 +887,24 @@ function aggregateFindings(pages, siteMeta) {
     addIssue("warning", "missing_og_image", "Pages are missing og:image", missingOgImageUrls);
   if (schemaWarningUrls.length)
     addIssue("warning", "schema_warning", "Pages have JSON-LD schema warnings (missing recommended fields)", schemaWarningUrls);
+  if (redirectingLinks.length)
+    addIssue("warning", "internal_link_redirect", "Internal links point at redirecting URLs (link straight to the final URL)", redirectingLinks);
+  if (nonCanonicalLinks.length)
+    addIssue("warning", "internal_link_non_canonical", "Internal links point at a duplicate URL whose canonical is a different sitemap page (link the canonical)", nonCanonicalLinks);
+  if (notInSitemapUrls.length)
+    addIssue("warning", "not_in_sitemap", "Indexable pages are linked internally but missing from sitemap.xml", notInSitemapUrls);
+  if (missingLastmodUrls.length)
+    addIssue("warning", "missing_lastmod", "Sitemap entries have no <lastmod> (crawlers cannot prioritize fresh pages)", missingLastmodUrls);
+  if (invalidLastmodUrls.length)
+    addIssue("warning", "invalid_lastmod", "Sitemap <lastmod> values are not W3C Datetime (YYYY-MM-DD or full ISO 8601 with timezone)", invalidLastmodUrls);
+  if (futureLastmodUrls.length)
+    addIssue("warning", "future_lastmod", "Sitemap <lastmod> values are in the future", futureLastmodUrls);
+  if (staleLastmodUrls.length)
+    addIssue("warning", "stale_lastmod", "Sitemap <lastmod> is older than the page's own JSON-LD dateModified", staleLastmodUrls);
+  if (uniformLastmod)
+    addIssue("warning", "uniform_lastmod", "Nearly every sitemap entry shares one <lastmod> (looks like a build timestamp; Google ignores lastmod it cannot trust)", [uniformLastmod]);
+  if (siteMeta.sitemapErrors && siteMeta.sitemapErrors.length)
+    addIssue("warning", "sitemap_fetch_error", "Some sitemaps could not be fetched or parsed", siteMeta.sitemapErrors);
 
   // Summary metrics (HTML-only denominator for HTML coverage stats)
   const okPages = pages.filter((p) => !p.blockedByRobots && p.status >= 200 && p.status < 300);
@@ -717,6 +935,10 @@ function aggregateFindings(pages, siteMeta) {
       canonicalCoveragePct: pct(withCanonical),
       ogImageCoveragePct: pct(withOgImage),
       dateModifiedCoveragePct: pct(withDateModified),
+      lastmodCoveragePct: lastmodPages === 0 ? 0 : Math.round(((lastmodPages - missingLastmodUrls.length) / lastmodPages) * 100),
+      linksProbed: probeData.results.length,
+      linkProbesSkipped: probeData.skipped,
+      notInSitemap: notInSitemapUrls.length,
       criticalIssueTypes: criticalCount,
       warningIssueTypes: warningCount,
     },
@@ -728,6 +950,7 @@ function aggregateFindings(pages, siteMeta) {
       redirected: p.redirected,
       blockedByRobots: p.blockedByRobots,
       noindex: p.noindex,
+      lastmod: p.lastmod || null,
       title: p.analysis ? p.analysis.title : "",
       titleLength: p.analysis ? p.analysis.titleLength : 0,
       descriptionLength: p.analysis ? p.analysis.descriptionLength : 0,
@@ -829,6 +1052,7 @@ async function runSiteCrawl(targetUrl, options = {}) {
         contentType,
         noindex: xRobotsNoindex || Boolean(analysis && analysis.metaNoindex),
         error: res.error,
+        lastmod: discovery.lastmodByUrl ? discovery.lastmodByUrl.get(url) || null : null,
         analysis,
       };
 
@@ -844,7 +1068,183 @@ async function runSiteCrawl(targetUrl, options = {}) {
   }
   await Promise.all(workers);
 
-  return aggregateFindings(results, discovery);
+  // Phase 2: probe internal links that point OUTSIDE the sitemap. Without this,
+  // a link to a 404 page that is not in sitemap.xml is invisible, and so is a
+  // real, indexable page the sitemap forgot to list.
+  const linkProbes = await probeOffSitemapLinks(results, discovery, {
+    fetchImpl,
+    userAgent,
+    timeoutMs,
+    concurrency,
+    delayMs,
+    maxLinkProbes: options.maxLinkProbes !== undefined ? options.maxLinkProbes : DEFAULT_MAX_LINK_PROBES,
+  });
+
+  return aggregateFindings(results, { ...discovery, linkProbes, now: options.now });
+}
+
+async function probeOffSitemapLinks(results, discovery, opts) {
+  const { fetchImpl, userAgent, timeoutMs, concurrency, delayMs, maxLinkProbes } = opts;
+  const probes = { results: [], skipped: 0, robotsSkipped: 0 };
+  if (!maxLinkProbes || maxLinkProbes <= 0) return probes;
+
+  const known = new Set();
+  for (const p of results) {
+    if (!p) continue;
+    known.add(normalizeGraphKey(p.url));
+    if (p.finalUrl) known.add(normalizeGraphKey(p.finalUrl));
+  }
+
+  const targets = [];
+  const queued = new Set();
+  for (const p of results) {
+    if (!p || !p.analysis) continue;
+    for (const key of p.analysis.internalLinks) {
+      if (known.has(key) || queued.has(key)) continue;
+      const href = (p.analysis.internalLinkHrefs && p.analysis.internalLinkHrefs[key]) || key;
+      queued.add(key);
+      let path = "/";
+      try {
+        const u = new URL(href);
+        path = u.pathname + u.search;
+      } catch {
+        continue;
+      }
+      if (discovery.robotsFound && !isAllowed(discovery.robotsParsed.groups, "*", path)) {
+        probes.robotsSkipped++;
+        continue;
+      }
+      targets.push(href);
+    }
+  }
+
+  const work = targets.slice(0, maxLinkProbes);
+  probes.skipped = targets.length - work.length;
+  let cursor = 0;
+  async function worker() {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= work.length) break;
+      const url = work[idx];
+      const res = await fetchWithRedirects(url, { fetchImpl, userAgent, timeoutMs });
+      const contentType = (res.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+      const isNonHtml = res.ok && Boolean(contentType) && !contentType.includes("html");
+      let metaNoindex = false;
+      let canonical = "";
+      if (res.ok && !isNonHtml && res.body) {
+        const a = analyzePageHtml(res.body, res.finalUrl || url);
+        metaNoindex = a.metaNoindex;
+        if (a.canonical) {
+          try {
+            canonical = new URL(a.canonical, res.finalUrl || url).toString();
+          } catch {
+            canonical = "";
+          }
+        }
+      }
+      probes.results.push({
+        url,
+        finalUrl: res.finalUrl || url,
+        status: res.status,
+        redirected: res.redirected,
+        redirectChain: res.redirectChain,
+        error: res.error,
+        isNonHtml,
+        noindex: metaNoindex || /\b(?:noindex|none)\b/i.test(res.headers["x-robots-tag"] || ""),
+        canonical,
+      });
+      if (delayMs > 0 && cursor < work.length) await sleep(delayMs);
+    }
+  }
+  const workers = [];
+  for (let w = 0; w < Math.min(concurrency, work.length); w++) workers.push(worker());
+  await Promise.all(workers);
+  return probes;
+}
+
+// ---------------------------------------------------------------------------
+// Baseline diff: did the fixes land, and did anything regress?
+// ---------------------------------------------------------------------------
+
+// Items carry volatile annotations ("(12 chars)", "(HTTP 404)"); the stable key
+// is the item with its trailing parenthetical removed, so a title that changes
+// from 72 to 66 chars is still the same finding.
+function issueItemKey(item) {
+  return String(item).replace(/\s*\([^()]*\)\s*$/, "").trim();
+}
+
+function diffReports(baseline, current) {
+  if (!baseline || !Array.isArray(baseline.issues)) {
+    throw new Error("baseline is not a site-crawl --json report (no issues array)");
+  }
+  const index = (report) => {
+    const map = new Map();
+    for (const issue of report.issues) {
+      const items = new Map();
+      for (const u of issue.urls || []) items.set(issueItemKey(u), u);
+      map.set(issue.id, { severity: issue.severity, message: issue.message, items });
+    }
+    return map;
+  };
+  const before = index(baseline);
+  const after = index(current);
+  const introduced = [];
+  const resolved = [];
+  let persisting = 0;
+
+  for (const [id, cur] of after.entries()) {
+    const prev = before.get(id);
+    for (const [key, item] of cur.items.entries()) {
+      if (prev && prev.items.has(key)) persisting++;
+      else introduced.push({ id, severity: cur.severity, item });
+    }
+  }
+  for (const [id, prev] of before.entries()) {
+    const cur = after.get(id);
+    for (const [key, item] of prev.items.entries()) {
+      if (!cur || !cur.items.has(key)) resolved.push({ id, severity: prev.severity, item });
+    }
+  }
+
+  const sameOrigin =
+    baseline.summary && current.summary ? baseline.summary.origin === current.summary.origin : true;
+  return {
+    baselineOrigin: baseline.summary ? baseline.summary.origin : null,
+    sameOrigin,
+    introduced,
+    resolved,
+    persisting,
+    newCritical: introduced.filter((i) => i.severity === "critical").length,
+  };
+}
+
+function formatDiffLines(diff, { markdown = false } = {}) {
+  const lines = [];
+  const head = markdown ? "## Changes since baseline" : "CHANGES SINCE BASELINE:";
+  lines.push(head);
+  if (markdown) lines.push("");
+  if (!diff.sameOrigin) {
+    lines.push(`${markdown ? "> " : "  "}Note: baseline was crawled from ${diff.baselineOrigin}, a different origin.`);
+  }
+  lines.push(
+    `${markdown ? "" : "  "}${diff.resolved.length} resolved, ${diff.introduced.length} new (${diff.newCritical} critical), ${diff.persisting} unchanged`,
+  );
+  if (markdown) lines.push("");
+  const section = (label, list, tag) => {
+    if (list.length === 0) return;
+    lines.push(markdown ? `**${label}**` : `  ${label}:`);
+    if (markdown) lines.push("");
+    for (const entry of list.slice(0, markdown ? 30 : 10)) {
+      lines.push(markdown ? `- \`${entry.id}\` ${entry.item}` : `    [${tag}] ${entry.id}: ${entry.item}`);
+    }
+    const cap = markdown ? 30 : 10;
+    if (list.length > cap) lines.push(markdown ? `- *...and ${list.length - cap} more*` : `    ... (+${list.length - cap} more)`);
+    if (markdown) lines.push("");
+  };
+  section("New", diff.introduced, "NEW");
+  section("Resolved", diff.resolved, "FIXED");
+  lines.push("");
+  return lines;
 }
 
 // ---------------------------------------------------------------------------
@@ -860,10 +1260,15 @@ function formatTerminal(report) {
     `Pages crawled: ${s.totalUrlsCrawled}  (200 OK: ${s.okPages}, redirects: ${s.redirectPages}, broken: ${s.brokenPages}, robots-blocked: ${s.robotsBlocked})`,
   );
   lines.push(
-    `Coverage:      canonical ${s.canonicalCoveragePct}% | JSON-LD ${s.schemaCoveragePct}% | og:image ${s.ogImageCoveragePct}% | dateModified ${s.dateModifiedCoveragePct}%`,
+    `Coverage:      canonical ${s.canonicalCoveragePct}% | JSON-LD ${s.schemaCoveragePct}% | og:image ${s.ogImageCoveragePct}% | dateModified ${s.dateModifiedCoveragePct}% | lastmod ${s.lastmodCoveragePct}%`,
   );
   lines.push(`Orphan pages:  ${s.orphanPages}`);
+  lines.push(
+    `Link probes:   ${s.linksProbed} off-sitemap internal links checked${s.linkProbesSkipped ? ` (${s.linkProbesSkipped} more skipped; raise --max-link-probes)` : ""}, ${s.notInSitemap} indexable but not in sitemap`,
+  );
   lines.push("");
+
+  if (report.diff) lines.push(...formatDiffLines(report.diff));
 
   const critical = report.issues.filter((i) => i.severity === "critical");
   const warnings = report.issues.filter((i) => i.severity === "warning");
@@ -920,8 +1325,13 @@ function formatMarkdown(report) {
   lines.push(`| JSON-LD coverage | ${s.schemaCoveragePct}% |`);
   lines.push(`| OG image coverage | ${s.ogImageCoveragePct}% |`);
   lines.push(`| dateModified coverage | ${s.dateModifiedCoveragePct}% |`);
+  lines.push(`| Sitemap lastmod coverage | ${s.lastmodCoveragePct}% |`);
   lines.push(`| Orphan sitemap pages | ${s.orphanPages} |`);
+  lines.push(`| Off-sitemap links probed | ${s.linksProbed}${s.linkProbesSkipped ? ` (+${s.linkProbesSkipped} skipped)` : ""} |`);
+  lines.push(`| Indexable pages missing from sitemap | ${s.notInSitemap} |`);
   lines.push("");
+
+  if (report.diff) lines.push(...formatDiffLines(report.diff, { markdown: true }));
 
   if (report.issues.length === 0) {
     lines.push("All checks passed with 0 critical issues and 0 warnings.");
@@ -950,6 +1360,8 @@ function formatMarkdown(report) {
 // CLI entry point
 // ---------------------------------------------------------------------------
 
+const FAIL_ON_MODES = ["critical", "warning", "regression", "never"];
+
 function parseArgs(argv) {
   const opts = {
     url: null,
@@ -960,6 +1372,9 @@ function parseArgs(argv) {
     timeoutMs: DEFAULT_TIMEOUT_MS,
     userAgent: DEFAULT_UA,
     format: "terminal",
+    maxLinkProbes: DEFAULT_MAX_LINK_PROBES,
+    baseline: null,
+    failOn: "critical",
     help: false,
   };
 
@@ -983,6 +1398,15 @@ function parseArgs(argv) {
       opts.timeoutMs = Number(argv[++i]);
     } else if (arg === "--user-agent") {
       opts.userAgent = argv[++i];
+    } else if (arg === "--max-link-probes") {
+      opts.maxLinkProbes = Number(argv[++i]);
+    } else if (arg === "--baseline") {
+      opts.baseline = argv[++i];
+    } else if (arg === "--fail-on") {
+      opts.failOn = argv[++i];
+      if (!FAIL_ON_MODES.includes(opts.failOn)) {
+        throw new Error(`--fail-on must be one of: ${FAIL_ON_MODES.join(", ")}`);
+      }
     } else if (!arg.startsWith("-") && !opts.url) {
       opts.url = arg;
     } else {
@@ -1001,6 +1425,10 @@ Options:
   --delay <ms>          Delay between requests per worker in ms (default: ${DEFAULT_DELAY_MS})
   --timeout <ms>        Per-request timeout in ms (default: ${DEFAULT_TIMEOUT_MS})
   --user-agent <ua>     Custom User-Agent string
+  --max-link-probes <n> Off-sitemap internal links to check (default: ${DEFAULT_MAX_LINK_PROBES}; 0 disables)
+  --baseline <file>     Diff against an earlier --json report (shows fixed / new findings)
+  --fail-on <mode>      Exit 1 on: critical (default) | warning | regression (new
+                        findings vs --baseline) | never
   --markdown            Output GitHub-flavored Markdown report
   --json                Output machine-readable JSON report
   --help, -h            Show this help message
@@ -1030,9 +1458,30 @@ async function main(argv = process.argv) {
     return 2;
   }
 
+  if (!Number.isFinite(opts.maxLinkProbes) || opts.maxLinkProbes < 0) {
+    process.stderr.write("site-crawl: --max-link-probes must be 0 or a positive integer\n");
+    return 2;
+  }
+  if (opts.failOn === "regression" && !opts.baseline) {
+    process.stderr.write("site-crawl: --fail-on regression needs --baseline <file>\n");
+    return 2;
+  }
+
+  let baseline = null;
+  if (opts.baseline) {
+    try {
+      baseline = JSON.parse(require("node:fs").readFileSync(opts.baseline, "utf8"));
+      if (!Array.isArray(baseline.issues)) throw new Error("no issues array");
+    } catch (err) {
+      process.stderr.write(`site-crawl: cannot read --baseline ${opts.baseline}: ${err.message}\n`);
+      return 2;
+    }
+  }
+
   let report;
   try {
     report = await runSiteCrawl(opts.url, opts);
+    if (baseline) report.diff = diffReports(baseline, report);
   } catch (err) {
     process.stderr.write(`site-crawl: error: ${err.message}\n`);
     return 2;
@@ -1046,6 +1495,13 @@ async function main(argv = process.argv) {
     process.stdout.write(formatTerminal(report));
   }
 
+  return exitCodeFor(report, opts.failOn);
+}
+
+function exitCodeFor(report, failOn = "critical") {
+  if (failOn === "never") return 0;
+  if (failOn === "warning") return report.issues.length > 0 ? 1 : 0;
+  if (failOn === "regression") return report.diff && report.diff.introduced.length > 0 ? 1 : 0;
   return report.summary.criticalIssueTypes > 0 ? 1 : 0;
 }
 
@@ -1060,6 +1516,11 @@ module.exports = {
   runSiteCrawl,
   formatTerminal,
   formatMarkdown,
+  diffReports,
+  issueItemKey,
+  exitCodeFor,
+  parseLastmod,
+  extractDateModified,
   normalizeGraphKey,
   parseArgs,
   main,
