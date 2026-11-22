@@ -12,6 +12,15 @@ small additions ship as patch releases (`0.3.x`); new skills ship as minor relea
 
 ## [Unreleased]
 
+### Added
+
+- **Site-Wide Sitemap & Internal Link Crawler** (`scripts/site-crawl.js`) + `/seo crawl <url>` — Pass B companion to `baseline-check.js`. Recursively discovers URLs from `robots.txt` / `sitemap.xml` / `<sitemapindex>`, respects `robots.txt` groups (reusing `baseline-check.js`), tracks redirects manually, and audits every page for broken/redirecting sitemap URLs, sitemap+`noindex` / `robots.txt` conflicts, non-HTML resources in `sitemap.xml`, duplicate `<title>` and `<meta name="description">`, canonical hygiene, JS-only client shells, per-page JSON-LD validation (reusing `schema-check.js`), `dateModified` GEO freshness coverage, broken internal links, and orphan pages (0 inbound internal links). Outputs terminal, `--markdown`, and `--json`; 8 hermetic offline unit tests (`test/site-crawl.test.js`).
+- **`ProfilePage` & `SoftwareApplication` schema validation** (`scripts/schema-check.js`, `scripts/schema-quick.py`) — Added Google Rich Result required/recommended checks for `ProfilePage` (`mainEntity`, `dateCreated`, `dateModified`) and `SoftwareApplication` (`name`, `offers`/`aggregateRating`, `applicationCategory`, `operatingSystem`).
+
+### Fixed
+
+- **schema validators: removed retired `WebSite.potentialAction` warning** (`scripts/schema-check.js`, `scripts/schema-quick.py`) — Google retired the Sitelinks Searchbox rich result on 2024-11-21; `WebSite` with `name` and `url` now validates cleanly without a false-alarm warning.
+
 ## [0.5.1] — 2026-09-04
 
 Correctness pass on the v0.5.0 toolchain. Four defects where a tool reported a

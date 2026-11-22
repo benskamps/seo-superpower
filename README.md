@@ -97,6 +97,7 @@ To keep the system robust, testable, and maintainable, every capability in `seo-
 │ schema-quick.py         │ Python 3.10+ │ Pure stdlib JSON-LD & Rich Result validator   │
 │ schema-check.js         │ Node.js 18+  │ Pure stdlib Node JSON-LD validator            │
 │ baseline-check.js       │ Node.js 18+  │ Deterministic Pass A site & --dir audit       │
+│ site-crawl.js           │ Node.js 18+  │ Pass B sitemap, schema & orphan-page crawler  │
 │ seo-lint.js             │ Node.js 18+  │ Pre-commit placeholder & SEO bug linter       │
 │ check.py                │ Python 3.10+ │ Cross-platform environment & credential check │
 │ detect-framework.js     │ Node.js 18+  │ App framework & route structure detector      │
@@ -387,6 +388,25 @@ Exit codes: `0` no decay, `1` decaying pages found, `2` could not evaluate
 
 ---
 
+### 8. Site-Wide Sitemap & Internal Link Crawler (`site-crawl.js`)
+
+Pass B companion to `baseline-check.js`. Crawls every URL in `sitemap.xml` (including `<sitemapindex>`) while honoring `robots.txt` and configurable rate limits. Catches site-wide regressions invisible to single-page audits: broken/redirecting sitemap URLs, sitemap+`noindex` and `robots.txt` conflicts, non-HTML sitemap entries, duplicate titles/descriptions, JS-only client shells, per-page JSON-LD errors, `dateModified` GEO freshness coverage, and orphan pages with 0 inbound internal links.
+
+```bash
+# Full site-wide crawl (respects robots.txt, rate-limited)
+node scripts/site-crawl.js https://example.com
+
+# Markdown report for PRs or SEO_AUDIT.md
+node scripts/site-crawl.js https://example.com --markdown
+
+# Machine-readable JSON with custom limits
+node scripts/site-crawl.js https://example.com --max-pages 200 --concurrency 6 --delay 50 --json
+```
+
+Exit codes: `0` clean crawl (0 critical issues), `1` critical SEO issues found, `2` bad arguments or unreachable/empty sitemap.
+
+---
+
 ## Commands & User Flow
 
 `seo-superpower` provides two core slash commands in Claude Code:
@@ -397,6 +417,7 @@ Runs the full diagnostic flow, triages site maturity, and routes directly to the
 ```bash
 /seo                           # Auto-diagnose phase, triage, and open a PR
 /seo audit <url>               # Fast no-OAuth audit (<60s). Ideal first-time entry point!
+/seo crawl <url>               # Full Pass B sitemap & internal-link crawl across all pages
 /seo bootstrap                 # Generate sitemaps, robots.txt, OG image, and JSON-LD
 /seo underserved               # GSC query analysis for high-opportunity striking-distance keywords
 /seo brief "<topic>"           # Generate research-backed brief and open a draft PR (draft: true)
@@ -510,13 +531,13 @@ Documentation:
 Every script, validator, and skill in `seo-superpower` is guarded by comprehensive offline unit tests and static analysis. Tests run in under 5 seconds with zero network calls:
 
 ```bash
-# 1. Run Node.js unit tests (293 tests across all scripts & fixtures)
+# 1. Run Node.js unit tests (304 tests across all scripts & fixtures)
 node --test test/*.test.js
 
-# 2. Run Python unit tests (47 tests across schema & CI validators)
+# 2. Run Python unit tests (49 tests across schema & CI validators)
 python -m unittest discover -s test
 
-# 3. Run comprehensive CI integrity validation (92 structural checks)
+# 3. Run comprehensive CI integrity validation (94 structural checks)
 python scripts/ci-validate.py
 ```
 

@@ -1,0 +1,1066 @@
+#!/usr/bin/env node
+"use strict";
+
+/**
+ * scripts/site-crawl.js — deterministic site-wide sitemap & internal link crawler.
+ *
+ * Zero dependencies, pure Node.js stdlib (Node 18+).
+ * Complements baseline-check.js (Pass A, single-page) with Pass B: crawls every URL
+ * in sitemap.xml (including <sitemapindex>) while honoring robots.txt and rate limits.
+ *
+ * Detects site-wide issues invisible to single-page checks:
+ *   - Broken (4xx/5xx) and redirecting (3xx) URLs listed in sitemap.xml
+ *   - Sitemap + noindex / robots.txt disallow conflicts
+ *   - Duplicate <title> and duplicate <meta name="description"> across pages
+ *   - Title / meta description length outliers
+ *   - Missing, relative, or non-self <link rel="canonical">
+ *   - Missing / multiple <h1>, thin pages, and JS-only client shells
+ *   - Open Graph (og:title, og:description, og:image) gaps
+ *   - Per-page JSON-LD schema validation (reuses scripts/schema-check.js)
+ *   - Internal link graph: orphan sitemap pages (0 inbound links) & broken internal links
+ *
+ * Usage:
+ *   node scripts/site-crawl.js <url> [options]
+ *     --sitemap <url>       Explicit sitemap URL (default: from robots.txt or /sitemap.xml)
+ *     --max-pages <n>       Maximum pages to crawl (default: 200)
+ *     --concurrency <n>     Concurrent fetches (default: 4)
+ *     --delay <ms>          Delay between requests per worker in ms (default: 100)
+ *     --timeout <ms>        Per-request timeout in ms (default: 10000)
+ *     --user-agent <ua>     Custom User-Agent (default: seo-superpower-crawler/0.6)
+ *     --markdown            Render GitHub-flavored Markdown audit report
+ *     --json                Render machine-readable JSON report
+ *     --help, -h            Print usage
+ *
+ * Exit codes:
+ *   0 — Clean crawl (0 critical issues)
+ *   1 — Critical SEO issues found
+ *   2 — Bad arguments, unreachable origin, or empty/unparseable sitemap
+ */
+
+const { parseRobots, isAllowed, normalizeUrl } = require("./baseline-check.js");
+const { validateJsonLd } = require("./schema-check.js");
+
+const DEFAULT_UA = "seo-superpower-crawler/0.6 (+https://github.com/benskamps/seo-superpower)";
+const DEFAULT_MAX_PAGES = 200;
+const DEFAULT_CONCURRENCY = 4;
+const DEFAULT_DELAY_MS = 100;
+const DEFAULT_TIMEOUT_MS = 10000;
+const MAX_REDIRECT_HOPS = 5;
+
+const TITLE_MIN = 20;
+const TITLE_MAX = 60;
+const DESC_MIN = 50;
+const DESC_MAX = 160;
+const THIN_WORDS = 150;
+const CLIENT_SHELL_WORDS = 30;
+
+const STATIC_EXT_RE =
+  /\.(?:png|jpe?g|gif|webp|avif|svg|ico|pdf|zip|gz|tar|mp4|mp3|webm|woff2?|ttf|eot|css|js|mjs|json|xml|txt|rss|atom)$/i;
+
+// ---------------------------------------------------------------------------
+// HTML & URL helpers
+// ---------------------------------------------------------------------------
+
+function decodeEntities(str) {
+  if (!str) return "";
+  return String(str)
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
+}
+
+function parseAttributes(tag) {
+  const attrs = Object.create(null);
+  const re = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  // Skip the tag name itself
+  const firstSpace = tag.search(/\s/);
+  if (firstSpace === -1) return attrs;
+  const rest = tag.slice(firstSpace);
+  let m;
+  while ((m = re.exec(rest)) !== null) {
+    const key = m[1].toLowerCase();
+    const val = m[2] !== undefined ? m[2] : m[3] !== undefined ? m[3] : m[4] !== undefined ? m[4] : "";
+    attrs[key] = decodeEntities(val);
+  }
+  return attrs;
+}
+
+function canonicalizeUrlForCompare(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    u.hash = "";
+    // Normalize trailing slash on non-root paths only for comparison?
+    // Actually keep trailing slash exact EXCEPT root "" vs "/" which URL normalizes to "/".
+    return u.toString();
+  } catch {
+    return String(rawUrl || "").trim();
+  }
+}
+
+function normalizeGraphKey(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    u.hash = "";
+    // Strip common tracking query params so ?utm_source=... doesn't break link matching
+    for (const key of [...u.searchParams.keys()]) {
+      if (/^(?:utm_|ref$|fbclid$|gclid$)/i.test(key)) {
+        u.searchParams.delete(key);
+      }
+    }
+    // Normalize trailing slash on path (except root)
+    if (u.pathname.length > 1 && u.pathname.endsWith("/")) {
+      u.pathname = u.pathname.slice(0, -1);
+    }
+    return u.toString();
+  } catch {
+    return String(rawUrl || "").trim();
+  }
+}
+
+function isSameHost(urlA, urlB) {
+  try {
+    const a = new URL(urlA);
+    const b = new URL(urlB);
+    return a.hostname.toLowerCase() === b.hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Sitemap XML parsing (handles <urlset> and <sitemapindex>)
+// ---------------------------------------------------------------------------
+
+function extractSitemapXml(xmlText) {
+  if (typeof xmlText !== "string" || !xmlText.trim()) {
+    return { kind: "empty", locs: [] };
+  }
+  const isIndex = /<sitemapindex[\s>]/i.test(xmlText);
+  const isUrlset = /<urlset[\s>]/i.test(xmlText);
+  if (!isIndex && !isUrlset) {
+    return { kind: "invalid", locs: [] };
+  }
+  const locs = [];
+  const re = /<loc\b[^>]*>([\s\S]*?)<\/loc>/gi;
+  let m;
+  while ((m = re.exec(xmlText)) !== null) {
+    const raw = decodeEntities(m[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")).trim();
+    if (raw) locs.push(raw);
+  }
+  return { kind: isIndex ? "index" : "urlset", locs };
+}
+
+// ---------------------------------------------------------------------------
+// Per-page HTML analysis
+// ---------------------------------------------------------------------------
+
+function analyzePageHtml(html, pageUrl) {
+  const source = typeof html === "string" ? html : "";
+
+  // Title
+  const titleMatch = source.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+  const title = titleMatch ? decodeEntities(titleMatch[1]).replace(/\s+/g, " ").trim() : "";
+
+  // Meta tags
+  let description = "";
+  let robotsMeta = "";
+  let googlebotMeta = "";
+  let ogTitle = "";
+  let ogDescription = "";
+  let ogImage = "";
+
+  const metaRe = /<meta\b[^>]*>/gi;
+  let mm;
+  while ((mm = metaRe.exec(source)) !== null) {
+    const attrs = parseAttributes(mm[0]);
+    const name = (attrs.name || "").toLowerCase().trim();
+    const prop = (attrs.property || "").toLowerCase().trim();
+    const content = (attrs.content || "").trim();
+    if (name === "description" && !description) description = content;
+    if (name === "robots") robotsMeta = robotsMeta ? `${robotsMeta}, ${content}` : content;
+    if (name === "googlebot") googlebotMeta = googlebotMeta ? `${googlebotMeta}, ${content}` : content;
+    if (prop === "og:title" && !ogTitle) ogTitle = content;
+    if (prop === "og:description" && !ogDescription) ogDescription = content;
+    if (prop === "og:image" && !ogImage) ogImage = content;
+  }
+
+  // Canonical link
+  let canonical = "";
+  const linkRe = /<link\b[^>]*>/gi;
+  let lm;
+  while ((lm = linkRe.exec(source)) !== null) {
+    const attrs = parseAttributes(lm[0]);
+    const relTokens = (attrs.rel || "").toLowerCase().split(/\s+/).filter(Boolean);
+    if (relTokens.includes("canonical") && attrs.href) {
+      canonical = attrs.href.trim();
+      break;
+    }
+  }
+
+  // H1 count
+  const h1Matches = source.match(/<h1\b[^>]*>[\s\S]*?<\/h1>/gi) || [];
+  const h1Count = h1Matches.length;
+
+  // Body visible text & word count
+  const bodyMatch = source.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
+  const bodyHtml = bodyMatch ? bodyMatch[1] : source;
+  const stripped = bodyHtml
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, " ")
+    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, " ")
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<[^>]+>/g, " ");
+  const plainText = decodeEntities(stripped).replace(/\s+/g, " ").trim();
+  const wordCount = plainText ? plainText.split(/\s+/).filter(Boolean).length : 0;
+
+  // Client-shell detection
+  const hasSpaMount = /id=["'](?:root|app|__next|__nuxt)["']/i.test(bodyHtml);
+  const hasScript = /<script\b/i.test(source);
+  const isClientShell = wordCount < CLIENT_SHELL_WORDS && hasSpaMount && hasScript;
+
+  // JSON-LD schema validation
+  let schema = { present: false, valid: true, types: [], errors: [], warnings: [], hasDateModified: false };
+  if (/<script[^>]*type=["']application\/ld\+json["'][^>]*>/i.test(source)) {
+    const res = validateJsonLd(source);
+    schema = {
+      present: true,
+      valid: res.valid,
+      types: res.types || [],
+      errors: res.errors || [],
+      warnings: res.warnings || [],
+      hasDateModified: /"dateModified"\s*:/i.test(source),
+    };
+  }
+
+  // Internal links (same host)
+  const internalLinks = new Set();
+  const aRe = /<a\b[^>]*>/gi;
+  let am;
+  while ((am = aRe.exec(source)) !== null) {
+    const attrs = parseAttributes(am[0]);
+    const href = (attrs.href || "").trim();
+    if (!href || href.startsWith("#") || /^(?:mailto:|tel:|javascript:|data:)/i.test(href)) {
+      continue;
+    }
+    try {
+      const resolved = new URL(href, pageUrl);
+      if (resolved.protocol !== "http:" && resolved.protocol !== "https:") continue;
+      if (!isSameHost(resolved.toString(), pageUrl)) continue;
+      if (STATIC_EXT_RE.test(resolved.pathname)) continue;
+      internalLinks.add(normalizeGraphKey(resolved.toString()));
+    } catch {
+      // ignore malformed href
+    }
+  }
+
+  const metaNoindex =
+    /\b(?:noindex|none)\b/i.test(robotsMeta) || /\b(?:noindex|none)\b/i.test(googlebotMeta);
+
+  return {
+    title,
+    titleLength: title.length,
+    description,
+    descriptionLength: description.length,
+    canonical,
+    h1Count,
+    wordCount,
+    isClientShell,
+    metaNoindex,
+    og: {
+      title: Boolean(ogTitle),
+      description: Boolean(ogDescription),
+      image: Boolean(ogImage),
+    },
+    schema,
+    internalLinks: [...internalLinks],
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Fetching with manual redirect tracking & timeout
+// ---------------------------------------------------------------------------
+
+async function fetchWithRedirects(url, { fetchImpl, userAgent, timeoutMs }) {
+  let currentUrl = url;
+  const chain = [];
+
+  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let res;
+    try {
+      res = await fetchImpl(currentUrl, {
+        method: "GET",
+        redirect: "manual",
+        headers: {
+          "user-agent": userAgent,
+          accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        },
+        signal: controller.signal,
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      return {
+        ok: false,
+        status: 0,
+        finalUrl: currentUrl,
+        redirected: chain.length > 0,
+        redirectChain: chain,
+        error: err && err.name === "AbortError" ? `timeout after ${timeoutMs}ms` : String(err.message || err),
+        headers: {},
+        body: "",
+      };
+    }
+    clearTimeout(timer);
+
+    const status = res.status;
+    const location = res.headers && typeof res.headers.get === "function" ? res.headers.get("location") : null;
+    if (status >= 300 && status < 400 && location) {
+      let nextUrl;
+      try {
+        nextUrl = new URL(location, currentUrl).toString();
+      } catch {
+        nextUrl = location;
+      }
+      chain.push({ status, from: currentUrl, to: nextUrl });
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    let body = "";
+    try {
+      body = await res.text();
+    } catch {
+      body = "";
+    }
+
+    const xRobots =
+      res.headers && typeof res.headers.get === "function" ? res.headers.get("x-robots-tag") || "" : "";
+    const contentType =
+      res.headers && typeof res.headers.get === "function" ? res.headers.get("content-type") || "" : "";
+
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      finalUrl: currentUrl,
+      redirected: chain.length > 0,
+      redirectChain: chain,
+      error: null,
+      headers: {
+        "x-robots-tag": xRobots,
+        "content-type": contentType,
+      },
+      body,
+    };
+  }
+
+  return {
+    ok: false,
+    status: 310,
+    finalUrl: currentUrl,
+    redirected: true,
+    redirectChain: chain,
+    error: `too many redirects (>${MAX_REDIRECT_HOPS})`,
+    headers: {},
+    body: "",
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Sitemap discovery & recursive loading
+// ---------------------------------------------------------------------------
+
+async function discoverSitemapUrls(origin, explicitSitemap, { fetchImpl, userAgent, timeoutMs, maxPages }) {
+  // Fetch robots.txt first (follow redirects so apex -> www resolves cleanly)
+  const robotsUrl = new URL("/robots.txt", origin).toString();
+  const robotsFetch = await fetchWithRedirects(robotsUrl, { fetchImpl, userAgent, timeoutMs });
+  const effectiveOrigin = (() => {
+    try {
+      return new URL(robotsFetch.finalUrl).origin;
+    } catch {
+      return new URL(origin).origin;
+    }
+  })();
+
+  const robotsParsed = robotsFetch.ok ? parseRobots(robotsFetch.body) : { groups: [], sitemaps: [] };
+
+  const seedSitemaps = [];
+  if (explicitSitemap) {
+    seedSitemaps.push(explicitSitemap);
+  } else if (robotsParsed.sitemaps && robotsParsed.sitemaps.length > 0) {
+    seedSitemaps.push(...robotsParsed.sitemaps);
+  } else {
+    seedSitemaps.push(new URL("/sitemap.xml", effectiveOrigin).toString());
+  }
+
+  const visitedSitemaps = new Set();
+  const discoveredUrls = [];
+  const seenUrls = new Set();
+  const sitemapErrors = [];
+
+  async function loadSitemap(smUrl, depth) {
+    if (depth > 2 || visitedSitemaps.has(smUrl) || discoveredUrls.length >= maxPages) return;
+    visitedSitemaps.add(smUrl);
+
+    const res = await fetchWithRedirects(smUrl, { fetchImpl, userAgent, timeoutMs });
+    if (!res.ok) {
+      sitemapErrors.push(`Failed to fetch sitemap ${smUrl}: HTTP ${res.status}${res.error ? ` (${res.error})` : ""}`);
+      return;
+    }
+    const parsed = extractSitemapXml(res.body);
+    if (parsed.kind === "index") {
+      for (const child of parsed.locs) {
+        if (discoveredUrls.length >= maxPages) break;
+        await loadSitemap(child, depth + 1);
+      }
+    } else if (parsed.kind === "urlset") {
+      for (const loc of parsed.locs) {
+        if (discoveredUrls.length >= maxPages) break;
+        if (!seenUrls.has(loc)) {
+          seenUrls.add(loc);
+          discoveredUrls.push(loc);
+        }
+      }
+    } else {
+      sitemapErrors.push(`Sitemap ${smUrl} is not valid XML (<urlset> or <sitemapindex> missing).`);
+    }
+  }
+
+  for (const sm of seedSitemaps) {
+    await loadSitemap(sm, 0);
+  }
+
+  return {
+    effectiveOrigin,
+    robotsParsed,
+    robotsFound: robotsFetch.ok,
+    sitemapsChecked: [...visitedSitemaps],
+    urls: discoveredUrls,
+    sitemapErrors,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Core crawl & site-wide aggregation
+// ---------------------------------------------------------------------------
+
+function sleep(ms) {
+  if (!ms || ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function aggregateFindings(pages, siteMeta) {
+  const issues = [];
+  const addIssue = (severity, id, message, urls = []) => {
+    issues.push({ severity, id, message, count: urls.length, urls });
+  };
+
+  // Buckets
+  const brokenSitemapUrls = [];
+  const redirectSitemapUrls = [];
+  const robotsConflicts = [];
+  const noindexConflicts = [];
+  const nonHtmlSitemapUrls = [];
+  const clientShellUrls = [];
+  const schemaErrorUrls = [];
+  const schemaWarningUrls = [];
+  const missingTitleUrls = [];
+  const shortTitleUrls = [];
+  const longTitleUrls = [];
+  const missingDescUrls = [];
+  const shortDescUrls = [];
+  const longDescUrls = [];
+  const missingCanonicalUrls = [];
+  const relativeCanonicalUrls = [];
+  const nonSelfCanonicalUrls = [];
+  const missingH1Urls = [];
+  const multiH1Urls = [];
+  const thinContentUrls = [];
+  const missingOgImageUrls = [];
+
+  const titleMap = new Map();
+  const descMap = new Map();
+  const statusByKey = new Map();
+
+  for (const p of pages) {
+    statusByKey.set(normalizeGraphKey(p.url), p.status);
+    if (p.finalUrl && p.finalUrl !== p.url) {
+      statusByKey.set(normalizeGraphKey(p.finalUrl), p.status);
+    }
+
+    if (p.blockedByRobots) {
+      robotsConflicts.push(p.url);
+      continue;
+    }
+
+    if (p.status === 0 || p.status >= 400) {
+      brokenSitemapUrls.push(`${p.url} (HTTP ${p.status}${p.error ? `: ${p.error}` : ""})`);
+      continue;
+    }
+
+    if (p.redirected) {
+      const firstHop = p.redirectChain[0];
+      redirectSitemapUrls.push(`${p.url} -> ${p.finalUrl} (${firstHop ? firstHop.status : "3xx"})`);
+    }
+
+    if (p.noindex) {
+      noindexConflicts.push(p.url);
+    }
+
+    if (p.isNonHtml) {
+      nonHtmlSitemapUrls.push(`${p.url} (${p.contentType || "non-HTML"})`);
+      continue;
+    }
+
+    const a = p.analysis;
+    if (!a) continue;
+
+    if (a.isClientShell) {
+      clientShellUrls.push(p.url);
+    } else if (a.wordCount < THIN_WORDS) {
+      thinContentUrls.push(`${p.url} (${a.wordCount} words)`);
+    }
+
+    // Titles
+    if (!a.title) {
+      missingTitleUrls.push(p.url);
+    } else {
+      if (a.titleLength < TITLE_MIN) shortTitleUrls.push(`${p.url} (${a.titleLength} chars)`);
+      if (a.titleLength > TITLE_MAX) longTitleUrls.push(`${p.url} (${a.titleLength} chars)`);
+      if (!p.noindex) {
+        const key = a.title.toLowerCase();
+        if (!titleMap.has(key)) titleMap.set(key, { value: a.title, urls: [] });
+        titleMap.get(key).urls.push(p.url);
+      }
+    }
+
+    // Meta descriptions
+    if (!a.description) {
+      missingDescUrls.push(p.url);
+    } else {
+      if (a.descriptionLength < DESC_MIN) shortDescUrls.push(`${p.url} (${a.descriptionLength} chars)`);
+      if (a.descriptionLength > DESC_MAX) longDescUrls.push(`${p.url} (${a.descriptionLength} chars)`);
+      if (!p.noindex) {
+        const key = a.description.toLowerCase();
+        if (!descMap.has(key)) descMap.set(key, { value: a.description, urls: [] });
+        descMap.get(key).urls.push(p.url);
+      }
+    }
+
+    // Canonicals
+    if (!a.canonical) {
+      missingCanonicalUrls.push(p.url);
+    } else if (!/^https?:\/\//i.test(a.canonical)) {
+      relativeCanonicalUrls.push(`${p.url} (canonical="${a.canonical}")`);
+    } else {
+      const targetNorm = canonicalizeUrlForCompare(p.finalUrl || p.url);
+      const canonNorm = canonicalizeUrlForCompare(a.canonical);
+      if (targetNorm !== canonNorm) {
+        nonSelfCanonicalUrls.push(`${p.url} -> ${a.canonical}`);
+      }
+    }
+
+    // H1
+    if (a.h1Count === 0) missingH1Urls.push(p.url);
+    else if (a.h1Count > 1) multiH1Urls.push(`${p.url} (${a.h1Count} H1s)`);
+
+    // OG image
+    if (!a.og.image) missingOgImageUrls.push(p.url);
+
+    // Schema
+    if (a.schema.present) {
+      if (!a.schema.valid) {
+        schemaErrorUrls.push(`${p.url}: ${a.schema.errors[0]}`);
+      } else if (a.schema.warnings.length > 0) {
+        schemaWarningUrls.push(`${p.url}: ${a.schema.warnings[0]}`);
+      }
+    }
+  }
+
+  // Duplicate titles & descriptions
+  const duplicateTitleGroups = [];
+  for (const group of titleMap.values()) {
+    if (group.urls.length >= 2) {
+      duplicateTitleGroups.push(`"${group.value}" (${group.urls.length} pages: ${group.urls.slice(0, 3).join(", ")})`);
+    }
+  }
+  const duplicateDescGroups = [];
+  for (const group of descMap.values()) {
+    if (group.urls.length >= 2) {
+      duplicateDescGroups.push(`"${group.value.slice(0, 60)}..." (${group.urls.length} pages: ${group.urls.slice(0, 3).join(", ")})`);
+    }
+  }
+
+  // Internal link graph: inbound counts & broken internal links (HTML pages only)
+  const inboundCount = new Map();
+  for (const p of pages) {
+    if (!p.blockedByRobots && !p.isNonHtml && p.status >= 200 && p.status < 300) {
+      inboundCount.set(normalizeGraphKey(p.finalUrl || p.url), 0);
+    }
+  }
+
+  const brokenInternalLinks = [];
+  const brokenLinkSeen = new Set();
+
+  for (const p of pages) {
+    if (!p.analysis || !Array.isArray(p.analysis.internalLinks)) continue;
+    const sourceKey = normalizeGraphKey(p.finalUrl || p.url);
+    for (const targetKey of p.analysis.internalLinks) {
+      if (targetKey === sourceKey) continue; // self-link doesn't count as inbound
+      if (inboundCount.has(targetKey)) {
+        inboundCount.set(targetKey, inboundCount.get(targetKey) + 1);
+      }
+      const targetStatus = statusByKey.get(targetKey);
+      if (targetStatus !== undefined && (targetStatus === 0 || targetStatus >= 400)) {
+        const pair = `${p.url} -> ${targetKey}`;
+        if (!brokenLinkSeen.has(pair)) {
+          brokenLinkSeen.add(pair);
+          brokenInternalLinks.push(`${pair} (HTTP ${targetStatus})`);
+        }
+      }
+    }
+  }
+
+  const orphanUrls = [];
+  const homeKey = normalizeGraphKey(`${siteMeta.effectiveOrigin}/`);
+  for (const [key, count] of inboundCount.entries()) {
+    if (key === homeKey) continue;
+    if (count === 0) orphanUrls.push(key);
+  }
+
+  // Critical issues (exit 1)
+  if (brokenSitemapUrls.length)
+    addIssue("critical", "sitemap_broken_url", "Sitemap contains broken (4xx/5xx/unreachable) URLs", brokenSitemapUrls);
+  if (robotsConflicts.length)
+    addIssue("critical", "sitemap_robots_conflict", "Sitemap URLs are blocked by robots.txt", robotsConflicts);
+  if (noindexConflicts.length)
+    addIssue("critical", "sitemap_noindex_conflict", "Sitemap URLs have noindex (meta robots or X-Robots-Tag)", noindexConflicts);
+  if (clientShellUrls.length)
+    addIssue("critical", "client_shell", "Pages render as JS-only client shells (invisible to AI crawlers)", clientShellUrls);
+  if (schemaErrorUrls.length)
+    addIssue("critical", "schema_error", "Pages have invalid JSON-LD schema errors", schemaErrorUrls);
+  if (missingTitleUrls.length)
+    addIssue("critical", "missing_title", "Pages are missing a <title> tag", missingTitleUrls);
+  if (duplicateTitleGroups.length)
+    addIssue("critical", "duplicate_title", "Duplicate <title> tags shared across multiple pages", duplicateTitleGroups);
+  if (brokenInternalLinks.length)
+    addIssue("critical", "broken_internal_link", "Internal links point to broken (4xx/5xx) pages", brokenInternalLinks);
+
+  // Warnings (non-fatal, high leverage)
+  if (redirectSitemapUrls.length)
+    addIssue("warning", "sitemap_redirect", "Sitemap lists redirecting URLs (should list final canonical 200 URLs)", redirectSitemapUrls);
+  if (nonHtmlSitemapUrls.length)
+    addIssue("warning", "non_html_in_sitemap", "Sitemap lists non-HTML resources (e.g. .txt, .xml feeds) — sitemaps should contain canonical HTML pages", nonHtmlSitemapUrls);
+  if (missingCanonicalUrls.length)
+    addIssue("warning", "missing_canonical", "Pages are missing <link rel=\"canonical\">", missingCanonicalUrls);
+  if (relativeCanonicalUrls.length)
+    addIssue("warning", "relative_canonical", "Pages use relative canonical URLs (must be absolute)", relativeCanonicalUrls);
+  if (nonSelfCanonicalUrls.length)
+    addIssue("warning", "non_self_canonical", "Sitemap pages canonicalize to a different URL", nonSelfCanonicalUrls);
+  if (missingDescUrls.length)
+    addIssue("warning", "missing_description", "Pages are missing <meta name=\"description\">", missingDescUrls);
+  if (duplicateDescGroups.length)
+    addIssue("warning", "duplicate_description", "Duplicate <meta name=\"description\"> shared across pages", duplicateDescGroups);
+  if (longTitleUrls.length)
+    addIssue("warning", "long_title", `Titles exceed ${TITLE_MAX} characters (may truncate in SERPs)`, longTitleUrls);
+  if (shortTitleUrls.length)
+    addIssue("warning", "short_title", `Titles are shorter than ${TITLE_MIN} characters`, shortTitleUrls);
+  if (longDescUrls.length)
+    addIssue("warning", "long_description", `Meta descriptions exceed ${DESC_MAX} characters`, longDescUrls);
+  if (shortDescUrls.length)
+    addIssue("warning", "short_description", `Meta descriptions are shorter than ${DESC_MIN} characters`, shortDescUrls);
+  if (missingH1Urls.length)
+    addIssue("warning", "missing_h1", "Pages are missing an <h1> heading", missingH1Urls);
+  if (multiH1Urls.length)
+    addIssue("warning", "multiple_h1", "Pages have more than one <h1> heading", multiH1Urls);
+  if (orphanUrls.length)
+    addIssue("warning", "orphan_page", "Orphan sitemap pages (0 inbound internal links from other crawled pages)", orphanUrls);
+  if (thinContentUrls.length)
+    addIssue("warning", "thin_content", `Pages have thin content (<${THIN_WORDS} words)`, thinContentUrls);
+  if (missingOgImageUrls.length)
+    addIssue("warning", "missing_og_image", "Pages are missing og:image", missingOgImageUrls);
+  if (schemaWarningUrls.length)
+    addIssue("warning", "schema_warning", "Pages have JSON-LD schema warnings (missing recommended fields)", schemaWarningUrls);
+
+  // Summary metrics (HTML-only denominator for HTML coverage stats)
+  const okPages = pages.filter((p) => !p.blockedByRobots && p.status >= 200 && p.status < 300);
+  const okHtmlPages = okPages.filter((p) => !p.isNonHtml);
+  const okCount = okPages.length;
+  const htmlCount = okHtmlPages.length;
+  const pct = (n) => (htmlCount === 0 ? 0 : Math.round((n / htmlCount) * 100));
+
+  const withSchema = okHtmlPages.filter((p) => p.analysis && p.analysis.schema.present).length;
+  const withCanonical = okHtmlPages.filter((p) => p.analysis && Boolean(p.analysis.canonical)).length;
+  const withOgImage = okHtmlPages.filter((p) => p.analysis && p.analysis.og.image).length;
+  const withDateModified = okHtmlPages.filter((p) => p.analysis && p.analysis.schema.hasDateModified).length;
+
+  const criticalCount = issues.filter((i) => i.severity === "critical").length;
+  const warningCount = issues.filter((i) => i.severity === "warning").length;
+
+  return {
+    summary: {
+      origin: siteMeta.effectiveOrigin,
+      sitemapsChecked: siteMeta.sitemapsChecked,
+      totalUrlsCrawled: pages.length,
+      okPages: okCount,
+      redirectPages: redirectSitemapUrls.length,
+      brokenPages: brokenSitemapUrls.length,
+      robotsBlocked: robotsConflicts.length,
+      orphanPages: orphanUrls.length,
+      schemaCoveragePct: pct(withSchema),
+      canonicalCoveragePct: pct(withCanonical),
+      ogImageCoveragePct: pct(withOgImage),
+      dateModifiedCoveragePct: pct(withDateModified),
+      criticalIssueTypes: criticalCount,
+      warningIssueTypes: warningCount,
+    },
+    issues,
+    pages: pages.map((p) => ({
+      url: p.url,
+      finalUrl: p.finalUrl,
+      status: p.status,
+      redirected: p.redirected,
+      blockedByRobots: p.blockedByRobots,
+      noindex: p.noindex,
+      title: p.analysis ? p.analysis.title : "",
+      titleLength: p.analysis ? p.analysis.titleLength : 0,
+      descriptionLength: p.analysis ? p.analysis.descriptionLength : 0,
+      canonical: p.analysis ? p.analysis.canonical : "",
+      h1Count: p.analysis ? p.analysis.h1Count : 0,
+      wordCount: p.analysis ? p.analysis.wordCount : 0,
+      isClientShell: p.analysis ? p.analysis.isClientShell : false,
+      schemaTypes: p.analysis ? p.analysis.schema.types : [],
+      inboundLinks: inboundCount.has(normalizeGraphKey(p.finalUrl || p.url))
+        ? inboundCount.get(normalizeGraphKey(p.finalUrl || p.url))
+        : null,
+    })),
+  };
+}
+
+async function runSiteCrawl(targetUrl, options = {}) {
+  const fetchImpl = options.fetchImpl || globalThis.fetch;
+  const userAgent = options.userAgent || DEFAULT_UA;
+  const maxPages = options.maxPages || DEFAULT_MAX_PAGES;
+  const concurrency = Math.max(1, options.concurrency || DEFAULT_CONCURRENCY);
+  const delayMs = options.delayMs !== undefined ? options.delayMs : DEFAULT_DELAY_MS;
+  const timeoutMs = options.timeoutMs || DEFAULT_TIMEOUT_MS;
+  const explicitSitemap = options.sitemap || null;
+
+  const origin = normalizeUrl(targetUrl);
+  if (!origin) {
+    throw new Error(`Invalid URL: ${targetUrl}`);
+  }
+
+  const discovery = await discoverSitemapUrls(origin, explicitSitemap, {
+    fetchImpl,
+    userAgent,
+    timeoutMs,
+    maxPages,
+  });
+
+  if (discovery.urls.length === 0) {
+    const detail = discovery.sitemapErrors.length
+      ? discovery.sitemapErrors.join("; ")
+      : "No URLs found in sitemap.xml";
+    throw new Error(detail);
+  }
+
+  const queue = discovery.urls.slice(0, maxPages);
+  const results = new Array(queue.length);
+  let cursor = 0;
+
+  async function worker() {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= queue.length) break;
+      const url = queue[idx];
+
+      // Check robots.txt before fetching
+      let urlPath = "/";
+      try {
+        const u = new URL(url);
+        urlPath = u.pathname + u.search;
+      } catch {
+        urlPath = "/";
+      }
+
+      if (discovery.robotsFound && !isAllowed(discovery.robotsParsed.groups, "*", urlPath)) {
+        results[idx] = {
+          url,
+          finalUrl: url,
+          status: 0,
+          redirected: false,
+          redirectChain: [],
+          blockedByRobots: true,
+          noindex: false,
+          error: "Blocked by robots.txt",
+          analysis: null,
+        };
+        continue;
+      }
+
+      const res = await fetchWithRedirects(url, { fetchImpl, userAgent, timeoutMs });
+      const xRobotsNoindex = /\b(?:noindex|none)\b/i.test(res.headers["x-robots-tag"] || "");
+      const contentType = (res.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+      const urlExtNonHtml = STATIC_EXT_RE.test(urlPath.split("?")[0]);
+      const headerNonHtml =
+        Boolean(contentType) && !contentType.includes("html") && !contentType.includes("xhtml");
+      const isNonHtml = res.ok && (headerNonHtml || (!contentType && urlExtNonHtml));
+
+      let analysis = null;
+      if (res.ok && !isNonHtml && res.body) {
+        analysis = analyzePageHtml(res.body, res.finalUrl || url);
+      }
+
+      results[idx] = {
+        url,
+        finalUrl: res.finalUrl || url,
+        status: res.status,
+        redirected: res.redirected,
+        redirectChain: res.redirectChain,
+        blockedByRobots: false,
+        isNonHtml,
+        contentType,
+        noindex: xRobotsNoindex || Boolean(analysis && analysis.metaNoindex),
+        error: res.error,
+        analysis,
+      };
+
+      if (delayMs > 0 && cursor < queue.length) {
+        await sleep(delayMs);
+      }
+    }
+  }
+
+  const workers = [];
+  for (let w = 0; w < Math.min(concurrency, queue.length); w++) {
+    workers.push(worker());
+  }
+  await Promise.all(workers);
+
+  return aggregateFindings(results, discovery);
+}
+
+// ---------------------------------------------------------------------------
+// Formatters (terminal & Markdown)
+// ---------------------------------------------------------------------------
+
+function formatTerminal(report) {
+  const s = report.summary;
+  const lines = [];
+  lines.push(`Site Crawl Audit — ${s.origin}`);
+  lines.push("");
+  lines.push(
+    `Pages crawled: ${s.totalUrlsCrawled}  (200 OK: ${s.okPages}, redirects: ${s.redirectPages}, broken: ${s.brokenPages}, robots-blocked: ${s.robotsBlocked})`,
+  );
+  lines.push(
+    `Coverage:      canonical ${s.canonicalCoveragePct}% | JSON-LD ${s.schemaCoveragePct}% | og:image ${s.ogImageCoveragePct}% | dateModified ${s.dateModifiedCoveragePct}%`,
+  );
+  lines.push(`Orphan pages:  ${s.orphanPages}`);
+  lines.push("");
+
+  const critical = report.issues.filter((i) => i.severity === "critical");
+  const warnings = report.issues.filter((i) => i.severity === "warning");
+
+  if (critical.length === 0 && warnings.length === 0) {
+    lines.push("[PASS] Clean crawl — 0 critical issues and 0 warnings.");
+    return lines.join("\n") + "\n";
+  }
+
+  if (critical.length > 0) {
+    lines.push(`CRITICAL ISSUES (${critical.length} categories):`);
+    for (const issue of critical) {
+      lines.push(`  [FAIL] ${issue.id} (${issue.count}): ${issue.message}`);
+      for (const u of issue.urls.slice(0, 5)) {
+        lines.push(`         - ${u}`);
+      }
+      if (issue.urls.length > 5) {
+        lines.push(`         ... (+${issue.urls.length - 5} more)`);
+      }
+    }
+    lines.push("");
+  } else {
+    lines.push("CRITICAL ISSUES: 0");
+    lines.push("");
+  }
+
+  if (warnings.length > 0) {
+    lines.push(`WARNINGS (${warnings.length} categories):`);
+    for (const issue of warnings) {
+      lines.push(`  [WARN] ${issue.id} (${issue.count}): ${issue.message}`);
+      for (const u of issue.urls.slice(0, 5)) {
+        lines.push(`         - ${u}`);
+      }
+      if (issue.urls.length > 5) {
+        lines.push(`         ... (+${issue.urls.length - 5} more)`);
+      }
+    }
+    lines.push("");
+  }
+
+  return lines.join("\n");
+}
+
+function formatMarkdown(report) {
+  const s = report.summary;
+  const lines = [];
+  lines.push(`# Site Crawl Audit — ${s.origin}`);
+  lines.push("");
+  lines.push("| Metric | Value |");
+  lines.push("|---|---|");
+  lines.push(`| Pages crawled | ${s.totalUrlsCrawled} |`);
+  lines.push(`| 200 OK / Redirects / Broken | ${s.okPages} / ${s.redirectPages} / ${s.brokenPages} |`);
+  lines.push(`| Canonical coverage | ${s.canonicalCoveragePct}% |`);
+  lines.push(`| JSON-LD coverage | ${s.schemaCoveragePct}% |`);
+  lines.push(`| OG image coverage | ${s.ogImageCoveragePct}% |`);
+  lines.push(`| dateModified coverage | ${s.dateModifiedCoveragePct}% |`);
+  lines.push(`| Orphan sitemap pages | ${s.orphanPages} |`);
+  lines.push("");
+
+  if (report.issues.length === 0) {
+    lines.push("All checks passed with 0 critical issues and 0 warnings.");
+    return lines.join("\n") + "\n";
+  }
+
+  lines.push("## Findings");
+  lines.push("");
+  for (const issue of report.issues) {
+    const badge = issue.severity === "critical" ? "CRITICAL" : "WARNING";
+    lines.push(`### [${badge}] \`${issue.id}\` (${issue.count})`);
+    lines.push(issue.message);
+    lines.push("");
+    for (const u of issue.urls.slice(0, 15)) {
+      lines.push(`- ${u}`);
+    }
+    if (issue.urls.length > 15) {
+      lines.push(`- *...and ${issue.urls.length - 15} more*`);
+    }
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// CLI entry point
+// ---------------------------------------------------------------------------
+
+function parseArgs(argv) {
+  const opts = {
+    url: null,
+    sitemap: null,
+    maxPages: DEFAULT_MAX_PAGES,
+    concurrency: DEFAULT_CONCURRENCY,
+    delayMs: DEFAULT_DELAY_MS,
+    timeoutMs: DEFAULT_TIMEOUT_MS,
+    userAgent: DEFAULT_UA,
+    format: "terminal",
+    help: false,
+  };
+
+  for (let i = 2; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--help" || arg === "-h") {
+      opts.help = true;
+    } else if (arg === "--json") {
+      opts.format = "json";
+    } else if (arg === "--markdown") {
+      opts.format = "markdown";
+    } else if (arg === "--sitemap") {
+      opts.sitemap = argv[++i];
+    } else if (arg === "--max-pages") {
+      opts.maxPages = Number(argv[++i]);
+    } else if (arg === "--concurrency") {
+      opts.concurrency = Number(argv[++i]);
+    } else if (arg === "--delay") {
+      opts.delayMs = Number(argv[++i]);
+    } else if (arg === "--timeout") {
+      opts.timeoutMs = Number(argv[++i]);
+    } else if (arg === "--user-agent") {
+      opts.userAgent = argv[++i];
+    } else if (!arg.startsWith("-") && !opts.url) {
+      opts.url = arg;
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  return opts;
+}
+
+const USAGE = `Usage: node scripts/site-crawl.js <url> [options]
+
+Options:
+  --sitemap <url>       Explicit sitemap URL (default: from robots.txt or /sitemap.xml)
+  --max-pages <n>       Maximum pages to crawl (default: ${DEFAULT_MAX_PAGES})
+  --concurrency <n>     Concurrent fetches (default: ${DEFAULT_CONCURRENCY})
+  --delay <ms>          Delay between requests per worker in ms (default: ${DEFAULT_DELAY_MS})
+  --timeout <ms>        Per-request timeout in ms (default: ${DEFAULT_TIMEOUT_MS})
+  --user-agent <ua>     Custom User-Agent string
+  --markdown            Output GitHub-flavored Markdown report
+  --json                Output machine-readable JSON report
+  --help, -h            Show this help message
+`;
+
+async function main(argv = process.argv) {
+  let opts;
+  try {
+    opts = parseArgs(argv);
+  } catch (err) {
+    process.stderr.write(`site-crawl: ${err.message}\n${USAGE}`);
+    return 2;
+  }
+
+  if (opts.help) {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+
+  if (!opts.url) {
+    process.stderr.write(`site-crawl: missing <url>\n${USAGE}`);
+    return 2;
+  }
+
+  if (!Number.isFinite(opts.maxPages) || opts.maxPages < 1) {
+    process.stderr.write("site-crawl: --max-pages must be a positive integer\n");
+    return 2;
+  }
+
+  let report;
+  try {
+    report = await runSiteCrawl(opts.url, opts);
+  } catch (err) {
+    process.stderr.write(`site-crawl: error: ${err.message}\n`);
+    return 2;
+  }
+
+  if (opts.format === "json") {
+    process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+  } else if (opts.format === "markdown") {
+    process.stdout.write(formatMarkdown(report));
+  } else {
+    process.stdout.write(formatTerminal(report));
+  }
+
+  return report.summary.criticalIssueTypes > 0 ? 1 : 0;
+}
+
+if (require.main === module) {
+  main(process.argv).then((code) => process.exit(code));
+}
+
+module.exports = {
+  extractSitemapXml,
+  analyzePageHtml,
+  aggregateFindings,
+  runSiteCrawl,
+  formatTerminal,
+  formatMarkdown,
+  normalizeGraphKey,
+  parseArgs,
+  main,
+};

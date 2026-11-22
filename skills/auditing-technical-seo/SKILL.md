@@ -46,7 +46,7 @@ When `lighthouse-mcp` and `gsc-mcp` aren't configured (user hasn't run `/seo-set
    - `GET <declared sitemap>` — 200, parses as sitemap XML, >0 URLs, within 50,000 URLs / 50 MB [7].
    - `GET /` — title, meta description, canonical, viewport, valid JSON-LD, single `<h1>`, no stray `noindex`.
 
-   Then fetch 2 inner pages discovered from the sitemap (a content page + a category/listing page if present) and repeat the head-tag checks on them.
+   Then fetch 2 inner pages discovered from the sitemap (a content page + a category/listing page if present) and repeat the head-tag checks on them — or, for a full Pass B site-wide audit, run **`scripts/site-crawl.js`** (`node scripts/site-crawl.js <url> --markdown`), which crawls every URL in `sitemap.xml` (respecting `robots.txt` and rate limits) to surface broken/redirecting sitemap URLs, sitemap+noindex conflicts, non-HTML sitemap entries, duplicate titles/descriptions, JS-only client shells, per-page JSON-LD errors, `dateModified` coverage, and orphan pages with 0 inbound internal links.
 
 2. **Judge head-tag quality.** The script reports presence and length; you judge fit. `<title>` 50–60 chars, `<meta name="description">` 150–160 chars, canonical self-referential or sensibly cross-referential, no `noindex` on a page that should rank. Presence is mechanical (scored); *quality* is the part that needs a reader.
 

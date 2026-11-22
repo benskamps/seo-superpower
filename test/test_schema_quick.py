@@ -256,6 +256,37 @@ class TestSchemaQuick(unittest.TestCase):
         self.assertIn("Schema Validation Result: CLEAN", rendered)
         self.assertIn("Schema Types Detected: Article", rendered)
 
+    def test_website_no_deprecated_potential_action_warning(self):
+        payload = {
+            "@context": "https://schema.org",
+            "@type": "WebSite",
+            "name": "Brokenbranch",
+            "url": "https://www.brokenbranch.dev/",
+        }
+        res = sq.validate_json_ld(json.dumps(payload))
+        self.assertTrue(res["valid"])
+        self.assertEqual(len(res["errors"]), 0)
+        self.assertEqual(len(res["warnings"]), 0)
+
+    def test_profile_page_and_software_application(self):
+        res_bad = sq.validate_json_ld(json.dumps({
+            "@context": "https://schema.org",
+            "@type": "ProfilePage",
+        }))
+        self.assertFalse(res_bad["valid"])
+        self.assertTrue(any("mainEntity" in e for e in res_bad["errors"]))
+
+        res_ok = sq.validate_json_ld(json.dumps({
+            "@context": "https://schema.org",
+            "@type": "SoftwareApplication",
+            "name": "SEO Superpower",
+            "applicationCategory": "DeveloperApplication",
+            "operatingSystem": "Cross-platform",
+            "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
+        }))
+        self.assertTrue(res_ok["valid"])
+        self.assertEqual(len(res_ok["warnings"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

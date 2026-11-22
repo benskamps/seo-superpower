@@ -240,8 +240,22 @@ function checkRequiredAndRecommended(entity, canonicalType, currentPath, errors,
     if (!entity.name && !entity.url) {
       errors.push(`${currentPath} (${canonicalType}): requires 'name' or 'url'`);
     }
+    rec("name");
     rec("url");
-    rec("potentialAction");
+    // Note: Google retired Sitelinks Searchbox (potentialAction) on Nov 21, 2024.
+  } else if (canonicalType === "ProfilePage") {
+    req("mainEntity", "Person or Organization described by the profile");
+    rec("dateCreated");
+    rec("dateModified");
+  } else if (canonicalType === "SoftwareApplication") {
+    req("name");
+    if (!entity.offers && !entity.aggregateRating) {
+      warnings.push(
+        `${currentPath} (${canonicalType}): missing recommended 'offers' or 'aggregateRating' for Google rich results`,
+      );
+    }
+    rec("applicationCategory");
+    rec("operatingSystem");
   }
 }
 

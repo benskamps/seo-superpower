@@ -353,3 +353,64 @@ test("schema-check: CLI exits 2 when --json or --url flag is missing argument", 
   assert.ok(stderrUrl.includes("--url requires a URL"));
 });
 
+test("schema-check: WebSite with name+url passes cleanly without deprecated potentialAction warning", () => {
+  const res = validateJsonLd(
+    JSON.stringify({
+      "@context": "https://schema.org",
+      "@type": "WebSite",
+      name: "Brokenbranch",
+      url: "https://www.brokenbranch.dev/",
+    }),
+  );
+  assert.equal(res.valid, true);
+  assert.equal(res.errors.length, 0);
+  assert.equal(res.warnings.length, 0);
+});
+
+test("schema-check: validates ProfilePage required mainEntity and recommended dates", () => {
+  const missingMain = validateJsonLd(
+    JSON.stringify({
+      "@context": "https://schema.org",
+      "@type": "ProfilePage",
+    }),
+  );
+  assert.equal(missingMain.valid, false);
+  assert.ok(missingMain.errors.some((e) => e.includes("mainEntity")));
+
+  const valid = validateJsonLd(
+    JSON.stringify({
+      "@context": "https://schema.org",
+      "@type": "ProfilePage",
+      mainEntity: { "@type": "Person", name: "Ben" },
+      dateCreated: "2026-01-01",
+      dateModified: "2026-11-01",
+    }),
+  );
+  assert.equal(valid.valid, true);
+  assert.equal(valid.warnings.length, 0);
+});
+
+test("schema-check: validates SoftwareApplication required name and recommended fields", () => {
+  const missingName = validateJsonLd(
+    JSON.stringify({
+      "@context": "https://schema.org",
+      "@type": "SoftwareApplication",
+    }),
+  );
+  assert.equal(missingName.valid, false);
+  assert.ok(missingName.errors.some((e) => e.includes("name")));
+
+  const valid = validateJsonLd(
+    JSON.stringify({
+      "@context": "https://schema.org",
+      "@type": "SoftwareApplication",
+      name: "SEO Superpower",
+      applicationCategory: "DeveloperApplication",
+      operatingSystem: "Cross-platform",
+      offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
+    }),
+  );
+  assert.equal(valid.valid, true);
+  assert.equal(valid.warnings.length, 0);
+});
+
