@@ -12,6 +12,52 @@ small additions ship as patch releases (`0.3.x`); new skills ship as minor relea
 
 ## [Unreleased]
 
+### Added
+
+- **Site-Wide Sitemap & Internal Link Crawler** (`scripts/site-crawl.js`) + `/seo crawl <url>` — Pass B companion to `baseline-check.js`. Recursively discovers URLs from `robots.txt` / `sitemap.xml` / `<sitemapindex>`, respects `robots.txt` groups (reusing `baseline-check.js`), tracks redirects manually, and audits every page for broken/redirecting sitemap URLs, sitemap+`noindex` / `robots.txt` conflicts, non-HTML resources in `sitemap.xml`, duplicate `<title>` and `<meta name="description">`, canonical hygiene, JS-only client shells, per-page JSON-LD validation (reusing `schema-check.js`), `dateModified` GEO freshness coverage, broken internal links, and orphan pages (0 inbound internal links). Outputs terminal, `--markdown`, and `--json`; 8 hermetic offline unit tests (`test/site-crawl.test.js`).
+- **site-crawl: off-sitemap link probing** (`--max-link-probes`, default 100) — internal links to URLs outside the sitemap are now fetched (robots.txt honored, exactly as linked). New findings: `broken_internal_link` for targets the sitemap never listed, `internal_link_redirect`, `internal_link_non_canonical` (link to a duplicate whose canonical is a sitemap page), and `not_in_sitemap` (indexable pages the sitemap forgot). Links through a redirect or alias credit the final page in the orphan graph.
+- **site-crawl: sitemap `<lastmod>` audit** — `missing_lastmod`, `invalid_lastmod` (not W3C Datetime), `future_lastmod`, `stale_lastmod` (older than the page's JSON-LD `dateModified`), `uniform_lastmod` (≥90% of ≥10 entries share one value), plus `lastmodCoveragePct`. Partially failed sitemaps now surface as `sitemap_fetch_error` instead of being dropped silently.
+- **site-crawl: `--baseline <report.json>` and `--fail-on critical|warning|regression|never`** — diff a crawl against an earlier `--json` report to see which findings were fixed, which are new, and which persist; `regression` fails CI only on new findings. Items are matched by URL, not by their volatile `(N chars)` / `(HTTP 404)` annotation. 11 new hermetic tests; a 10-mutant check confirms each new rule turns a test red.
+- **`ProfilePage` & `SoftwareApplication` schema validation** (`scripts/schema-check.js`, `scripts/schema-quick.py`) — Added Google Rich Result required/recommended checks for `ProfilePage` (`mainEntity`, `dateCreated`, `dateModified`) and `SoftwareApplication` (`name`, `offers`/`aggregateRating`, `applicationCategory`, `operatingSystem`).
+
+### Fixed
+
+- **site-crawl hardening: false alarms on unfamiliar sites** — found by crawling astro.build, www.gov.uk, nodejs.org, developer.mozilla.org and docs.github.com (25 pages each) and by a Codex review; each fix has a test that was seen red first.
+  - The whole sitemap is now read (bounded at 50,000 URLs / 50 files), not just the first `--max-pages` URLs. Before, any linked page listed past the crawl budget was reported `not_in_sitemap` (30 of 30 probes on gov.uk and MDN). When the read is cut short, `not_in_sitemap` is skipped and the report says so.
+  - `orphan_page` only runs on a full crawl. On a partial crawl the uncrawled pages may link the page, so it was flagging most of the sample (21 of 25 on gov.uk and nodejs.org); the report now shows `skipped (partial crawl: N of M sitemap URLs)`.
+  - `not_in_sitemap` ignores links that redirect off-site (astro.build `/chat/` to Discord) and query-string views (`?search=&categories[]=…`), and lists a page once when two links redirect to it.
+  - Article/BlogPosting/NewsArticle `headline` is recommended, not required ([Google's Article docs](https://developers.google.com/search/docs/appearance/structured-data/article) list no required properties). gov.uk's NewsArticles use `name` and were raising 21 critical `schema_error`s. Same change in `schema-quick.py`.
+  - A body that stalls after the headers now times out (the deadline used to be cleared before the body was read, so it could hang forever); bodies are streamed with a 52 MB cap, and binary sitemap entries (PDF, images) are classified from `content-type` without being downloaded.
+  - A redirect loop and a failed body read now count as broken (status 0) instead of passing; an empty 200 HTML page is analyzed (missing title) instead of reading as clean.
+  - Commented-out markup is ignored (a commented `<meta name="robots" content="noindex">` raised a critical noindex conflict); relative links resolve against `<base href>`.
+  - robots.txt is matched for the crawler's own token (`seo-superpower-crawler`), not only `*`.
+  - File-level gzipped sitemaps (`.xml.gz` served as `application/gzip`) and namespace-prefixed sitemaps (`<sm:urlset>`) parse; impossible lastmod dates like `2026-02-31` are `invalid_lastmod` instead of silently rolling to March 3.
+  - `--baseline`: a new build timestamp no longer shows `uniform_lastmod` as one fixed plus one new finding.
+  - Links are checked by the exact URL linked: a 404 on `/docs` is no longer hidden because `/docs/` is a healthy sitemap page.
+  - Every redirect hop is re-checked: the crawler never follows a redirect into a robots-disallowed path (reported as `sitemap_robots_conflict … (redirects to …)`) or off the site (the redirect is still reported; the other site is not fetched).
+  - `--baseline` diffs duplicate-title/description groups per page (`members` in `--json`), so a page joining a duplicate group is a regression; a baseline saved before `members` existed falls back to the old matching instead of reporting a wave of changes. A parenthetical glued to a URL (`/post(draft)`) is no longer stripped as an annotation.
+- **site-crawl: fixes from the Antigravity outside review** of the hardening above (7 P1, 11 P2 raised; every one fixed here was first reproduced as a failing test):
+  - A link to a robots-blocked sitemap URL is no longer a critical `broken_internal_link (HTTP 0)`; its status is unknown, not broken.
+  - A failed or cut-off child sitemap (HTTP error, byte cap, nesting deeper than 2) marks the sitemap partly read, so the orphan and not-in-sitemap checks skip, and terminal/Markdown print "skipped" instead of `0`.
+  - On `/docs/`, a link to a broken `/docs` is reported (the self-link shortcut skipped it); an unprobed `/docs/` no longer inherits the 404 of a listed `/docs`.
+  - apex and `www` are one site for sitemap membership and redirect hops; another scheme (`ftp:`) or port is off-site.
+  - Page fetches no longer buffer `application/octet-stream`/`gzip` downloads (only sitemap fetches read those); a 503 whose body fails keeps its 503; redirect and timed-out bodies are released.
+  - A redirect loop is no longer also reported as "link straight to the final URL"; error texts carry no parentheses, so `--baseline` keys stay stable.
+  - `<!--` inside a script no longer swallows the page; `<base>` uses the first one with an `href`.
+  - Tracking parameters (`?utm_source=`) no longer hide a sitemap gap; a query-routed page that names itself canonical (`?p=123`) is checked like any page.
+  - Duplicate-group `members` key on the case-folded full value, so a casing change or a shared 60-char prefix does not churn `--baseline`.
+  - The streamed-body test now fails if the reader stops before the cap (checked with a mutant).
+  - From Antigravity's re-review of those fixes: `/old` and `/old/` redirecting separately are two findings (redirect and duplicate-URL blame is per exact URL); a chain that runs out of hops no longer marks its unfetched last target broken; two tests that passed with their fix reverted now fail without it (each checked with a mutant).
+- **site-crawl: false alarms found by crawling every product site** (thelongway.ai, vibecrafting.ai, visualinventory.ai, scarecares.com, scoutsplus.org, exp-lore.ai, brokenbranch.dev), each reproduced as a failing test first:
+  - A page whose canonical names another URL is a duplicate, not an orphan (scoutsplus.org's `/premium` lands on `/?winddown=1`, canonical = home).
+  - Prefilled `?query` links to a sitemap page (vibecrafting.ai's 57 `/design?prompt=…` links) are no longer flagged as duplicate-URL links; a different path that canonicalizes elsewhere still is.
+  - `non_self_canonical` names the URL actually served when the sitemap URL redirected (it printed "X -> X").
+- **robots.txt: repeated groups for one agent are merged** (RFC 9309 2.2.1) in the shared `baseline-check.js` parser, so a second `User-agent: *` block is no longer ignored by `site-crawl.js` and `codebase-mirror.js`; a browser-style `--user-agent` (`Mozilla/5.0 (compatible; Googlebot/2.1; …)`) matches robots.txt as `Googlebot`.
+- **Schema validators agree on more inputs:** the `schema-validate` MCP server now validates entities inside `@graph`, checks every type in an `@type` array, treats whitespace-only values as missing, reports wrong `@type` casing, and errors on a missing schema.org `@context`; `schema-check.js` treats an empty object as missing, like the other two.
+- **Schema rule parity across all three validators** — the `schema-validate` MCP server also required Article `headline` and had no rules for `BlogPosting`/`NewsArticle`; it now matches `schema-check.js` and `schema-quick.py`, enforced by `test/test_schema_validate_server.py` (run in the `mcp-smoke` CI job with `REQUIRE_MCP=1` so it cannot pass by skipping). `skills/adding-schema-markup/SOURCES.md` no longer lists four Article fields as required.
+- **Docs match the crawler** — `/seo crawl` and `auditing-technical-seo` no longer say every sitemap URL is checked: the sitemap is read in full, `--max-pages` (default 200) are crawled, and a skipped orphan check is reported as "not checked", never "no orphans".
+- **schema validators: removed retired `WebSite.potentialAction` warning** (`scripts/schema-check.js`, `scripts/schema-quick.py`) — Google retired the Sitelinks Searchbox rich result on 2024-11-21; `WebSite` with `name` and `url` now validates cleanly without a false-alarm warning.
+
 ## [0.5.1] — 2026-09-04
 
 Correctness pass on the v0.5.0 toolchain. Four defects where a tool reported a

@@ -108,7 +108,7 @@ function validateTypeCasing(givenType, currentPath, errors) {
 function checkRequiredAndRecommended(entity, canonicalType, currentPath, errors, warnings) {
   function req(field, desc = "") {
     const val = entity[field];
-    if (val === undefined || val === null || (typeof val === "string" && !val.trim()) || (Array.isArray(val) && val.length === 0)) {
+    if (val === undefined || val === null || (typeof val === "string" && !val.trim()) || (Array.isArray(val) && val.length === 0) || (val && typeof val === "object" && !Array.isArray(val) && Object.keys(val).length === 0)) {
       const msg = `${currentPath} (${canonicalType}): missing required field '${field}'${desc ? ` (${desc})` : ""}`;
       errors.push(msg);
       return false;
@@ -118,7 +118,7 @@ function checkRequiredAndRecommended(entity, canonicalType, currentPath, errors,
 
   function rec(field, desc = "") {
     const val = entity[field];
-    if (val === undefined || val === null || (typeof val === "string" && !val.trim()) || (Array.isArray(val) && val.length === 0)) {
+    if (val === undefined || val === null || (typeof val === "string" && !val.trim()) || (Array.isArray(val) && val.length === 0) || (val && typeof val === "object" && !Array.isArray(val) && Object.keys(val).length === 0)) {
       const msg = `${currentPath} (${canonicalType}): missing recommended field '${field}'${desc ? ` (${desc})` : ""}`;
       warnings.push(msg);
       return false;
@@ -127,7 +127,9 @@ function checkRequiredAndRecommended(entity, canonicalType, currentPath, errors,
   }
 
   if (canonicalType === "Article" || canonicalType === "BlogPosting" || canonicalType === "NewsArticle") {
-    req("headline");
+    // Google's Article docs list no required properties (headline is
+    // recommended), so a missing headline must not be a critical error.
+    rec("headline");
     rec("author");
     rec("datePublished");
     rec("dateModified");
@@ -240,8 +242,22 @@ function checkRequiredAndRecommended(entity, canonicalType, currentPath, errors,
     if (!entity.name && !entity.url) {
       errors.push(`${currentPath} (${canonicalType}): requires 'name' or 'url'`);
     }
+    rec("name");
     rec("url");
-    rec("potentialAction");
+    // Note: Google retired Sitelinks Searchbox (potentialAction) on Nov 21, 2024.
+  } else if (canonicalType === "ProfilePage") {
+    req("mainEntity", "Person or Organization described by the profile");
+    rec("dateCreated");
+    rec("dateModified");
+  } else if (canonicalType === "SoftwareApplication") {
+    req("name");
+    if (!entity.offers && !entity.aggregateRating) {
+      warnings.push(
+        `${currentPath} (${canonicalType}): missing recommended 'offers' or 'aggregateRating' for Google rich results`,
+      );
+    }
+    rec("applicationCategory");
+    rec("operatingSystem");
   }
 }
 

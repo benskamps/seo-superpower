@@ -155,25 +155,32 @@ function parseRobots(text) {
  */
 function groupForAgent(groups, agent) {
   const needle = String(agent).toLowerCase();
-  let best = null;
-  let bestLen = -1;
-  let wildcard = null;
+  let bestToken = null;
+  let hasWildcard = false;
 
   for (const group of groups) {
     for (const token of group.agents) {
       if (token === "*") {
-        if (!wildcard) wildcard = group;
+        hasWildcard = true;
         continue;
       }
       // A record matches if the agent name starts with the token.
-      if (needle.startsWith(token) && token.length > bestLen) {
-        best = group;
-        bestLen = token.length;
+      if (needle.startsWith(token) && (bestToken === null || token.length > bestToken.length)) {
+        bestToken = token;
       }
     }
   }
 
-  return best || wildcard || null;
+  // RFC 9309 2.2.1: when several groups match the chosen agent, their rules
+  // are combined. A robots.txt with two "User-agent: *" blocks has both apply.
+  const target = bestToken !== null ? bestToken : hasWildcard ? "*" : null;
+  if (target === null) return null;
+  const matching = groups.filter((g) => g.agents.includes(target));
+  if (matching.length === 1) return matching[0];
+  return {
+    agents: [...new Set(matching.flatMap((g) => g.agents))],
+    rules: matching.flatMap((g) => g.rules),
+  };
 }
 
 /**

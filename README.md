@@ -97,6 +97,7 @@ To keep the system robust, testable, and maintainable, every capability in `seo-
 │ schema-quick.py         │ Python 3.10+ │ Pure stdlib JSON-LD & Rich Result validator   │
 │ schema-check.js         │ Node.js 18+  │ Pure stdlib Node JSON-LD validator            │
 │ baseline-check.js       │ Node.js 18+  │ Deterministic Pass A site & --dir audit       │
+│ site-crawl.js           │ Node.js 18+  │ Pass B sitemap, schema & orphan-page crawler  │
 │ seo-lint.js             │ Node.js 18+  │ Pre-commit placeholder & SEO bug linter       │
 │ check.py                │ Python 3.10+ │ Cross-platform environment & credential check │
 │ detect-framework.js     │ Node.js 18+  │ App framework & route structure detector      │
@@ -387,6 +388,37 @@ Exit codes: `0` no decay, `1` decaying pages found, `2` could not evaluate
 
 ---
 
+### 8. Site-Wide Sitemap & Internal Link Crawler (`site-crawl.js`)
+
+Pass B companion to `baseline-check.js`. Reads all of `sitemap.xml` (including `<sitemapindex>`, gzipped and namespaced files) and crawls up to `--max-pages` of its URLs while honoring `robots.txt` (on every redirect hop) and configurable rate limits. Catches site-wide regressions invisible to single-page audits: broken/redirecting sitemap URLs, sitemap+`noindex` and `robots.txt` conflicts, non-HTML sitemap entries, duplicate titles/descriptions, JS-only client shells, per-page JSON-LD errors, `dateModified` GEO freshness coverage, and orphan pages with 0 inbound internal links.
+
+```bash
+# Full site-wide crawl (respects robots.txt, rate-limited)
+node scripts/site-crawl.js https://example.com
+
+# Markdown report for PRs or SEO_AUDIT.md
+node scripts/site-crawl.js https://example.com --markdown
+
+# Machine-readable JSON with custom limits
+node scripts/site-crawl.js https://example.com --max-pages 200 --concurrency 6 --delay 50 --json
+
+# Before/after: save a baseline, ship fixes, then see what got fixed and what regressed
+node scripts/site-crawl.js https://example.com --json > crawl-before.json
+node scripts/site-crawl.js https://example.com --baseline crawl-before.json --fail-on regression
+```
+
+After the sitemap pass it **probes internal links that point outside the sitemap** (up to `--max-link-probes`, default 100, robots.txt honored, each URL requested exactly as linked). That catches broken links to pages the sitemap never listed, links that go through a redirect (`internal_link_redirect`), links to a duplicate URL such as `index.html` whose canonical is a sitemap page (`internal_link_non_canonical`), and real indexable pages the sitemap forgot (`not_in_sitemap`). Links through a redirect or alias still credit the final page, so they do not produce false orphans.
+
+`--max-pages` limits how many pages are fetched, not how much of the sitemap is read: the full sitemap (up to 50,000 URLs) is always loaded, so "missing from the sitemap" is judged against the whole list. Orphan detection needs the whole link graph, so it runs only when every sitemap URL was crawled; on a sample the report says `skipped (partial crawl: N of M sitemap URLs)` rather than guessing.
+
+It also audits sitemap `<lastmod>`: missing, not W3C Datetime, in the future, older than the page's own JSON-LD `dateModified` (`stale_lastmod`), or one value shared by ~every entry (`uniform_lastmod`, a build timestamp Google learns to ignore).
+
+`--baseline` matches findings by URL rather than by annotation, so a title that shrinks from 72 to 66 characters is still the same finding, not a fix plus a regression.
+
+Exit codes: `0` clean crawl (0 critical issues), `1` critical SEO issues found, `2` bad arguments or unreachable/empty sitemap. `--fail-on warning` fails on any finding, `--fail-on regression` fails only on findings that are new since `--baseline`, `--fail-on never` always exits 0.
+
+---
+
 ## Commands & User Flow
 
 `seo-superpower` provides two core slash commands in Claude Code:
@@ -397,6 +429,7 @@ Runs the full diagnostic flow, triages site maturity, and routes directly to the
 ```bash
 /seo                           # Auto-diagnose phase, triage, and open a PR
 /seo audit <url>               # Fast no-OAuth audit (<60s). Ideal first-time entry point!
+/seo crawl <url>               # Full Pass B sitemap & internal-link crawl across all pages
 /seo bootstrap                 # Generate sitemaps, robots.txt, OG image, and JSON-LD
 /seo underserved               # GSC query analysis for high-opportunity striking-distance keywords
 /seo brief "<topic>"           # Generate research-backed brief and open a draft PR (draft: true)
@@ -510,13 +543,13 @@ Documentation:
 Every script, validator, and skill in `seo-superpower` is guarded by comprehensive offline unit tests and static analysis. Tests run in under 5 seconds with zero network calls:
 
 ```bash
-# 1. Run Node.js unit tests (293 tests across all scripts & fixtures)
+# 1. Run Node.js unit tests (all scripts & fixtures; the runner prints the count)
 node --test test/*.test.js
 
-# 2. Run Python unit tests (47 tests across schema & CI validators)
+# 2. Run Python unit tests (schema & CI validators; the MCP parity test skips unless its deps are installed)
 python -m unittest discover -s test
 
-# 3. Run comprehensive CI integrity validation (92 structural checks)
+# 3. Run CI integrity validation (structural checks)
 python scripts/ci-validate.py
 ```
 

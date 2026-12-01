@@ -1,6 +1,6 @@
 ---
 description: One-call SEO. Diagnoses the site, routes to the right skill, ships a PR or a ranked list. Use without arguments to triage from scratch, or pass a phrase like "audit", "underserved keywords", "refresh stale content", or "bootstrap".
-argument-hint: "[optional intent: audit | bootstrap | underserved | refresh | brief | mirror | hreflang | geo-check | geo-diff]"
+argument-hint: "[optional intent: audit | crawl | bootstrap | underserved | refresh | brief | mirror | hreflang | geo-check | geo-diff]"
 ---
 
 You're being invoked via the `/seo` slash command. Trigger the `seo-superpower` meta-skill to diagnose and route.
@@ -16,6 +16,7 @@ If `$ARGUMENTS` is empty, run the full diagnostic flow from `seo-superpower` (li
 If `$ARGUMENTS` contains an explicit intent, skip diagnosis and route directly:
 - `audit <url>` → **no-OAuth quick path.** Routes to the No-MCP fallback documented in `skills/seo-superpower/SKILL.md` (Pass A baseline + `skills/auditing-technical-seo/SKILL.md` No-MCP fallback section). Lands in <60s with a partial `SEO_AUDIT.md`, no `/seo-setup` required. If `PSI_API_KEY` is set, `scripts/psi-quick.py` adds CWV; otherwise the audit notes "CWV skipped — run /seo-setup to unlock." Use this when the user wants signal before committing to OAuth.
 - `audit` or `technical` (no URL) → `auditing-technical-seo` (full MCP path if connected, else the same No-MCP fallback above)
+- `crawl <url>` → `auditing-technical-seo` (Pass B site-wide sitemap & internal-link crawler via `scripts/site-crawl.js`: reads the whole sitemap, then checks up to `--max-pages` URLs (default 200) for 4xx/5xx, redirects, robots/noindex conflicts, duplicate titles/descriptions, client-shell rendering, and JSON-LD errors; probes off-sitemap links; reports orphan pages only when every sitemap URL was crawled — on a sample it says the orphan check was skipped)
 - `bootstrap` → `seo-bootstrap`
 - `measure` or `setup` → `setting-up-seo-measurement`
 - `underserved` or `keywords` → `finding-underserved-keywords`

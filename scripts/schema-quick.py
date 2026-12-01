@@ -160,7 +160,9 @@ def check_required_and_recommended(
         return True
 
     if canonical_type in ("Article", "BlogPosting", "NewsArticle"):
-        req("headline")
+        # Google's Article docs list no required properties (headline is
+        # recommended), so a missing headline must not be a critical error.
+        rec("headline")
         rec("author")
         rec("datePublished")
         rec("dateModified")
@@ -270,8 +272,23 @@ def check_required_and_recommended(
     elif canonical_type == "WebSite":
         if not entity.get("name") and not entity.get("url"):
             errors.append(f"{path} ({canonical_type}): requires 'name' or 'url'")
+        rec("name")
         rec("url")
-        rec("potentialAction")
+        # Note: Google retired Sitelinks Searchbox (potentialAction) on Nov 21, 2024.
+
+    elif canonical_type == "ProfilePage":
+        req("mainEntity", "Person or Organization described by the profile")
+        rec("dateCreated")
+        rec("dateModified")
+
+    elif canonical_type == "SoftwareApplication":
+        req("name")
+        if not entity.get("offers") and not entity.get("aggregateRating"):
+            warnings.append(
+                f"{path} ({canonical_type}): missing recommended 'offers' or 'aggregateRating' for Google rich results"
+            )
+        rec("applicationCategory")
+        rec("operatingSystem")
 
 
 def validate_entity(
