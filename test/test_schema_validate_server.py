@@ -10,6 +10,7 @@ which turns a skip into a failure there, so the checks cannot pass by not runnin
 """
 
 import importlib.util
+import json
 import os
 import pathlib
 import unittest
@@ -48,6 +49,37 @@ class TestSchemaValidateParity(unittest.TestCase):
             self.assertNotIn("note", res, f"{t} has no rule mapping")
             self.assertEqual(res["type"], t)
             self.assertIn("headline", res["recommended_present"])
+
+
+@unittest.skipIf(server is None, f"schema-validate deps not installed: {IMPORT_ERROR}")
+class TestValidateJsonLdParity(unittest.TestCase):
+    """Same inputs, same verdicts as scripts/schema-check.js and schema-quick.py."""
+
+    def v(self, doc):
+        return server._validate_jsonld_impl(json.dumps(doc))
+
+    def test_graph_wrapped_article_is_validated(self):
+        res = self.v({"@context": "https://schema.org", "@graph": [{"@type": "Article", "headline": "x"}]})
+        self.assertTrue(res["valid"], res)
+        self.assertEqual(res["type"], "Article")
+        self.assertTrue(any("author" in w for w in res["warnings"]), res)
+
+    def test_every_type_in_a_type_array_is_checked(self):
+        res = self.v({"@context": "https://schema.org", "@type": ["WebPage", "Product"]})
+        self.assertFalse(res["valid"], "Product rules were skipped because WebPage came first")
+
+    def test_whitespace_only_value_is_missing(self):
+        res = self.v({"@context": "https://schema.org", "@type": "Article", "headline": "   "})
+        self.assertTrue(any("headline" in w for w in res["warnings"]), res)
+
+    def test_type_casing_is_an_error(self):
+        res = self.v({"@context": "https://schema.org", "@type": "article", "headline": "x"})
+        self.assertFalse(res["valid"])
+        self.assertTrue(any("casing" in e for e in res["errors"]), res)
+
+    def test_missing_context_is_an_error(self):
+        res = self.v({"@type": "Article", "headline": "x"})
+        self.assertFalse(res["valid"])
 
 
 if __name__ == "__main__":

@@ -276,9 +276,13 @@ function parseLastmod(raw) {
 }
 
 // robots.txt matches groups by product token: "seo-superpower-crawler/0.6 (+url)"
-// is the "seo-superpower-crawler" agent.
+// is the "seo-superpower-crawler" agent. Browser-style strings name the bot
+// inside the comment: "Mozilla/5.0 (compatible; Googlebot/2.1; +url)" is Googlebot.
 function robotsAgentToken(userAgent) {
-  const token = String(userAgent || "").trim().split(/[\/\s]/)[0];
+  const ua = String(userAgent || "").trim();
+  const compatible = ua.match(/\(compatible;\s*([A-Za-z][\w.-]*)/i);
+  if (/^Mozilla\//i.test(ua) && compatible) return compatible[1];
+  const token = ua.split(/[\/\s]/)[0];
   return token || "*";
 }
 
@@ -923,7 +927,10 @@ function aggregateFindings(pages, siteMeta) {
       const targetNorm = canonicalizeUrlForCompare(p.finalUrl || p.url);
       const canonNorm = canonicalizeUrlForCompare(a.canonical);
       if (targetNorm !== canonNorm) {
-        nonSelfCanonicalUrls.push(`${p.url} -> ${a.canonical}`);
+        // When the sitemap URL redirected, name the page actually served, or
+        // "X -> X" hides that the canonical points back at a redirecting URL.
+        const served = p.finalUrl && p.finalUrl !== p.url ? ` (served from ${p.finalUrl})` : "";
+        nonSelfCanonicalUrls.push(`${p.url} -> ${a.canonical}${served}`);
       }
     }
 
@@ -1038,7 +1045,17 @@ function aggregateFindings(pages, siteMeta) {
     if (isOk && canonicalKey && canonicalKey !== finalKey && listedKeys.has(siteKey(canonicalKey))) {
       // e.g. /labs/x/index.html canonicalizing to /labs/x/ (which IS in the
       // sitemap): not a sitemap gap, just a link to a duplicate URL.
-      const aliasEntry = { canonicalKey, canonical: probe.canonical, href: sameUrlString(probe.url) };
+      // A prefilled view of the same path (/design?prompt=...) still credits
+      // /design in the link graph, but linking it is deliberate, not a fault.
+      let queryOnly = false;
+      try {
+        const f = new URL(finalUrl);
+        const c = new URL(probe.canonical, finalUrl);
+        queryOnly = f.search.length > 1 && f.pathname.replace(/\/$/, "") === c.pathname.replace(/\/$/, "");
+      } catch {
+        queryOnly = false;
+      }
+      const aliasEntry = { canonicalKey, canonical: probe.canonical, href: sameUrlString(probe.url), queryOnly };
       if (!aliasByKey.has(key)) aliasByKey.set(key, aliasEntry);
       aliasByExact.set(aliasEntry.href, aliasEntry);
     } else if (
@@ -1106,7 +1123,7 @@ function aggregateFindings(pages, siteMeta) {
         });
       }
       for (const b of blames) {
-        if (b.alias) {
+        if (b.alias && !b.alias.queryOnly) {
           const pair = `${p.url} -> ${b.href}`;
           if (!aliasLinkSeen.has(pair)) {
             aliasLinkSeen.add(pair);
@@ -1194,9 +1211,20 @@ function aggregateFindings(pages, siteMeta) {
       ? "skipped (sitemap only partly read)"
       : `skipped (partial crawl: ${pages.length} of ${sitemapTotal} sitemap URLs)`;
   const homeKey = normalizeGraphKey(`${siteMeta.effectiveOrigin}/`);
+  // A page whose canonical names another URL is a duplicate (scoutsplus.org's
+  // /premium lands on /?winddown=1, canonical = home): links go to the
+  // canonical, so "nothing links here" is expected, not an orphan.
+  const duplicateKeys = new Set();
+  for (const p of pages) {
+    const a = p.analysis;
+    if (!a || !a.canonical || !/^https?:\/\//i.test(a.canonical)) continue;
+    if (canonicalizeUrlForCompare(p.finalUrl || p.url) !== canonicalizeUrlForCompare(a.canonical)) {
+      duplicateKeys.add(normalizeGraphKey(p.finalUrl || p.url));
+    }
+  }
   if (fullCrawl) {
     for (const [key, count] of inboundCount.entries()) {
-      if (key === homeKey) continue;
+      if (key === homeKey || duplicateKeys.has(key)) continue;
       if (count === 0) orphanUrls.push(key);
     }
   }

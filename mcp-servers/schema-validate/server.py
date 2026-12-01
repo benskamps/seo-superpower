@@ -195,8 +195,37 @@ def _has_field(node: dict[str, Any], field: str) -> bool:
             v = node[key]
             if v in (None, "", [], {}):
                 continue
+            if isinstance(v, str) and not v.strip():
+                continue  # "   " is missing, as in schema-check.js / schema-quick.py
             return True
     return False
+
+
+# Case-insensitive lookup so "article" is recognized (and reported as a casing
+# error) instead of silently skipping every rule.
+_CANONICAL_TYPES = {k.lower(): k for k in GOOGLE_RICH_RESULT_FIELDS}
+
+
+def _types_of(node: dict[str, Any]) -> list[str]:
+    t = node.get("@type") or node.get("type")
+    raw = t if isinstance(t, list) else [t]
+    return [_strip_schema_prefix(x) for x in raw if isinstance(x, str) and x]
+
+
+def _entity_nodes(parsed: Any) -> list[dict[str, Any]]:
+    """Top-level entities plus every entity inside an @graph (WordPress/Yoast
+    emit {"@context": ..., "@graph": [{"@type": "Article", ...}]})."""
+    roots = parsed if isinstance(parsed, list) else [parsed]
+    nodes: list[dict[str, Any]] = []
+    for root in roots:
+        if not isinstance(root, dict):
+            continue
+        if _types_of(root):
+            nodes.append(root)
+        graph = root.get("@graph")
+        if isinstance(graph, list):
+            nodes.extend(n for n in graph if isinstance(n, dict))
+    return nodes
 
 
 def _is_schema_org_context(parsed: Any) -> bool:
@@ -240,14 +269,20 @@ def _validate_jsonld_impl(json_ld_string: str) -> dict[str, Any]:
             "expanded": {},
         }
 
-    # Context check.
+    # Context check: an error, as in schema-check.js and schema-quick.py.
+    # Google cannot read the vocabulary without a schema.org @context.
     if not _is_schema_org_context(parsed if isinstance(parsed, dict) else (parsed[0] if isinstance(parsed, list) and parsed else {})):
-        warnings.append(
-            "@context does not reference schema.org — validation will be shallow"
-        )
+        errors.append("@context is missing or does not reference schema.org")
 
-    # Type extraction.
-    extracted_type = _extract_type(parsed)
+    # Type extraction: every entity, including those inside @graph.
+    nodes = _entity_nodes(parsed)
+    extracted_type = None
+    for n in nodes:
+        for t in _types_of(n):
+            extracted_type = _CANONICAL_TYPES.get(t.lower(), t)
+            break
+        if extracted_type:
+            break
     if extracted_type is None:
         errors.append("Missing @type — JSON-LD must declare a type for rich-result eligibility")
 
@@ -265,26 +300,27 @@ def _validate_jsonld_impl(json_ld_string: str) -> dict[str, Any]:
     else:
         warnings.append("pyld not installed — skipping context expansion")
 
-    # Per-type field checks (uses the parsed form, not expanded, for simplicity).
-    node = parsed[0] if isinstance(parsed, list) and parsed else parsed
-    if extracted_type and isinstance(node, dict):
-        rules = GOOGLE_RICH_RESULT_FIELDS.get(extracted_type)
-        if rules:
+    # Per-type field checks on every entity and every type it declares
+    # (["WebPage", "Product"] gets the Product rules too).
+    for node in nodes:
+        for declared in _types_of(node):
+            canonical = _CANONICAL_TYPES.get(declared.lower())
+            if canonical is None:
+                continue
+            if declared != canonical:
+                errors.append(
+                    f"@type '{declared}' has incorrect casing. Schema.org specifies '{canonical}'."
+                )
+            rules = GOOGLE_RICH_RESULT_FIELDS[canonical]
             for field in rules.get("required", []):
                 if not _has_field(node, field):
-                    errors.append(
-                        f"Missing required field '{field}' for {extracted_type}"
-                    )
-            for group in AT_LEAST_ONE_RULES.get(extracted_type, []):
+                    errors.append(f"Missing required field '{field}' for {canonical}")
+            for group in AT_LEAST_ONE_RULES.get(canonical, []):
                 if not any(_has_field(node, f) for f in group):
-                    errors.append(
-                        f"{extracted_type} requires at least one of: {', '.join(group)}"
-                    )
+                    errors.append(f"{canonical} requires at least one of: {', '.join(group)}")
             for field in rules.get("recommended", []):
                 if not _has_field(node, field):
-                    warnings.append(
-                        f"Missing recommended field '{field}' for {extracted_type}"
-                    )
+                    warnings.append(f"Missing recommended field '{field}' for {canonical}")
 
     return {
         "valid": len(errors) == 0,
@@ -299,8 +335,13 @@ def _check_required_fields_impl(
     json_ld_dict: dict[str, Any], type_override: str | None = None,
 ) -> dict[str, Any]:
     """Shared logic for the check_required_fields tool."""
-    declared = type_override or _extract_type(json_ld_dict) or ""
-    declared = _strip_schema_prefix(declared)
+    if type_override:
+        declared = _strip_schema_prefix(type_override)
+    else:
+        # The first declared type that has rules (["WebPage", "Article"] -> Article).
+        types = _types_of(json_ld_dict) if isinstance(json_ld_dict, dict) else []
+        declared = next((t for t in types if t.lower() in _CANONICAL_TYPES), types[0] if types else "")
+    declared = _CANONICAL_TYPES.get(declared.lower(), declared)
 
     rules = GOOGLE_RICH_RESULT_FIELDS.get(declared)
     if rules is None:

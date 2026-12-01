@@ -417,3 +417,10 @@ test("schema-check: validates SoftwareApplication required name and recommended 
   assert.equal(valid.warnings.length, 0);
 });
 
+
+test("schema-check: an empty object counts as missing (parity with schema-quick.py and the MCP server)", () => {
+  const res = validateJsonLd(
+    JSON.stringify({ "@context": "https://schema.org", "@type": "Article", headline: "x", author: {} }),
+  );
+  assert.ok(res.warnings.some((w) => w.includes("author")), JSON.stringify(res.warnings));
+});

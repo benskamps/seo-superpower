@@ -1388,6 +1388,71 @@ test("agy P2: duplicate-title members do not churn when the first page's casing 
   assert.equal(d.introduced.filter((x) => x.id === "duplicate_title").length, 0, JSON.stringify(d.introduced));
 });
 
+test("deferred: a browser-style --user-agent matches robots.txt by its bot token", async () => {
+  // "Mozilla/5.0 (compatible; Googlebot/2.1; ...)" is Googlebot, not "Mozilla".
+  const routes = oneSitemapRoutes(
+    {
+      "https://example.com/robots.txt": makeResponse(200, "User-agent: *\nAllow: /\n\nUser-agent: Googlebot\nDisallow: /private\n"),
+      "https://example.com/": html(),
+      "https://example.com/private": html({ canonical: "https://example.com/private" }),
+    },
+    ["https://example.com/", "https://example.com/private"],
+  );
+  const report = await crawlRoutes(routes, {
+    userAgent: "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+  });
+  assert.ok(report.issues.some((i) => i.id === "sitemap_robots_conflict"), JSON.stringify(report.issues.map((i) => i.id)));
+});
+
+test("product crawl: a sitemap URL redirecting to the homepage with a query is not an orphan", async () => {
+  // scoutsplus.org: /premium -> /?winddown=1, whose canonical is the home page.
+  const routes = oneSitemapRoutes(
+    {
+      "https://example.com/": html({ canonical: "https://example.com/", links: ["/about"] }),
+      "https://example.com/about": html({ canonical: "https://example.com/about", links: ["/"] }),
+      "https://example.com/premium": makeResponse(307, "", { location: "/?winddown=1" }),
+      "https://example.com/?winddown=1": html({ canonical: "https://example.com/", links: ["/about"] }),
+    },
+    ["https://example.com/", "https://example.com/about", "https://example.com/premium"],
+  );
+  const report = await crawlRoutes(routes);
+  const orphans = report.issues.find((i) => i.id === "orphan_page");
+  assert.ok(!orphans, JSON.stringify(orphans));
+  assert.ok(report.issues.some((i) => i.id === "sitemap_redirect"), "the redirecting sitemap entry is still reported");
+});
+
+test("product crawl: prefilled ?query links to a sitemap page are not duplicate-URL links", async () => {
+  // vibecrafting.ai: /design?prompt=... canonicalizes to /design on purpose.
+  const routes = oneSitemapRoutes(
+    {
+      "https://example.com/": html({ links: ["/design?prompt=bookshelf", "/old-design"] }),
+      "https://example.com/design": html({ canonical: "https://example.com/design", links: ["/"] }),
+      "https://example.com/design?prompt=bookshelf": html({ canonical: "https://example.com/design" }),
+      "https://example.com/old-design": html({ canonical: "https://example.com/design" }),
+    },
+    ["https://example.com/", "https://example.com/design"],
+  );
+  const report = await crawlRoutes(routes, { maxLinkProbes: 10 });
+  const dup = report.issues.find((i) => i.id === "internal_link_non_canonical");
+  assert.ok(dup, "a different path that canonicalizes elsewhere is still a duplicate link");
+  assert.deepEqual(dup.urls.map((u) => u.split(" -> ")[1].split(" ")[0]), ["https://example.com/old-design"]);
+});
+
+test("product crawl: a non-self canonical names the URL actually served", async () => {
+  // scoutsplus.org: sitemap lists the apex, it 307s to www, canonical names the apex.
+  const routes = {
+    "https://example.com/robots.txt": makeResponse(200, "User-agent: *\nAllow: /\n"),
+    "https://example.com/sitemap.xml": makeResponse(200, "<urlset><url><loc>https://example.com/about</loc></url></urlset>"),
+    "https://example.com/about": makeResponse(307, "", { location: "https://www.example.com/about" }),
+    "https://www.example.com/about": html({ canonical: "https://example.com/about" }),
+  };
+  const report = await crawlRoutes(routes);
+  const ns = report.issues.find((i) => i.id === "non_self_canonical");
+  assert.ok(ns, JSON.stringify(report.issues.map((i) => i.id)));
+  assert.match(ns.urls[0], /served from https:\/\/www\.example\.com\/about/);
+  assert.equal(issueItemKey(ns.urls[0]), "https://example.com/about -> https://example.com/about");
+});
+
 test("hardening: a new build timestamp is not a uniform_lastmod regression", () => {
   const mk = (ts) => ({
     summary: {},

@@ -108,7 +108,7 @@ function validateTypeCasing(givenType, currentPath, errors) {
 function checkRequiredAndRecommended(entity, canonicalType, currentPath, errors, warnings) {
   function req(field, desc = "") {
     const val = entity[field];
-    if (val === undefined || val === null || (typeof val === "string" && !val.trim()) || (Array.isArray(val) && val.length === 0)) {
+    if (val === undefined || val === null || (typeof val === "string" && !val.trim()) || (Array.isArray(val) && val.length === 0) || (val && typeof val === "object" && !Array.isArray(val) && Object.keys(val).length === 0)) {
       const msg = `${currentPath} (${canonicalType}): missing required field '${field}'${desc ? ` (${desc})` : ""}`;
       errors.push(msg);
       return false;
@@ -118,7 +118,7 @@ function checkRequiredAndRecommended(entity, canonicalType, currentPath, errors,
 
   function rec(field, desc = "") {
     const val = entity[field];
-    if (val === undefined || val === null || (typeof val === "string" && !val.trim()) || (Array.isArray(val) && val.length === 0)) {
+    if (val === undefined || val === null || (typeof val === "string" && !val.trim()) || (Array.isArray(val) && val.length === 0) || (val && typeof val === "object" && !Array.isArray(val) && Object.keys(val).length === 0)) {
       const msg = `${currentPath} (${canonicalType}): missing recommended field '${field}'${desc ? ` (${desc})` : ""}`;
       warnings.push(msg);
       return false;
