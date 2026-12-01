@@ -23,7 +23,7 @@ Notes / quirks:
   * `pyld` performs context expansion against schema.org. The library will
     fetch `https://schema.org/` once and cache it in-process. Offline runs
     will warn but still proceed with shallow validation.
-  * The required-fields mapping is hardcoded for 9 common rich-result types
+  * The required-fields mapping is hardcoded for 11 common rich-result types
     (Article, BlogPosting, NewsArticle, Product, FAQPage, HowTo, BreadcrumbList, Organization, Recipe,
     Event, JobPosting). It mirrors Google Search Central documentation and
     must be updated by hand when Google revises the rules.

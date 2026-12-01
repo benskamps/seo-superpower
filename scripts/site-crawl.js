@@ -853,7 +853,9 @@ function aggregateFindings(pages, siteMeta) {
 
     statusByKey.set(normalizeGraphKey(p.url), p.status);
     statusByExact.set(sameUrlString(p.url), p.status);
-    if (p.finalUrl && p.finalUrl !== p.url) {
+    // On status 0 after redirects (out of hops), finalUrl was never fetched:
+    // its status is unknown, so it must not be recorded as broken.
+    if (p.finalUrl && p.finalUrl !== p.url && p.status !== 0) {
       statusByKey.set(normalizeGraphKey(p.finalUrl), p.status);
       statusByExact.set(sameUrlString(p.finalUrl), p.status);
     }
@@ -965,13 +967,19 @@ function aggregateFindings(pages, siteMeta) {
 
   // Off-sitemap link probes (phase 2) feed the same status/redirect maps.
   const probeData = siteMeta.linkProbes || { results: [], skipped: 0, robotsSkipped: 0 };
-  const redirectByKey = new Map(); // link key -> { finalKey, finalUrl, status }
+  const redirectByKey = new Map(); // link key -> { finalKey, finalUrl, status } (graph credit)
+  const redirectByExact = new Map(); // exact URL -> same entry (blame: /old and /old/ can both redirect)
+  const aliasByExact = new Map();
+  const addRedirect = (key, entry) => {
+    if (!redirectByKey.has(key)) redirectByKey.set(key, entry);
+    redirectByExact.set(entry.href, entry);
+  };
   for (const p of pages) {
     // status 0 = the redirect chain failed (a loop): that is a broken URL, not
     // a "link straight to the final URL" case.
     if (p.redirected && p.finalUrl && !p.blockedByRobots && p.status !== 0) {
       const first = p.redirectChain && p.redirectChain[0];
-      redirectByKey.set(normalizeGraphKey(p.url), {
+      addRedirect(normalizeGraphKey(p.url), {
         href: sameUrlString(p.url),
         finalKey: normalizeGraphKey(p.finalUrl),
         finalUrl: p.finalUrl,
@@ -1012,7 +1020,7 @@ function aggregateFindings(pages, siteMeta) {
     if (!statusByKey.has(key)) statusByKey.set(key, probe.status);
     if (probe.redirected && probe.finalUrl && probe.status !== 0) {
       const first = probe.redirectChain && probe.redirectChain[0];
-      redirectByKey.set(key, {
+      addRedirect(key, {
         href: sameUrlString(probe.url),
         finalKey: normalizeGraphKey(probe.finalUrl),
         finalUrl: probe.finalUrl,
@@ -1030,7 +1038,9 @@ function aggregateFindings(pages, siteMeta) {
     if (isOk && canonicalKey && canonicalKey !== finalKey && listedKeys.has(siteKey(canonicalKey))) {
       // e.g. /labs/x/index.html canonicalizing to /labs/x/ (which IS in the
       // sitemap): not a sitemap gap, just a link to a duplicate URL.
-      aliasByKey.set(key, { canonicalKey, canonical: probe.canonical, href: sameUrlString(probe.url) });
+      const aliasEntry = { canonicalKey, canonical: probe.canonical, href: sameUrlString(probe.url) };
+      if (!aliasByKey.has(key)) aliasByKey.set(key, aliasEntry);
+      aliasByExact.set(aliasEntry.href, aliasEntry);
     } else if (
       isOk &&
       sitemapComplete &&
@@ -1076,26 +1086,39 @@ function aggregateFindings(pages, siteMeta) {
       if (targetKey !== sourceKey && inboundCount.has(targetKey)) {
         inboundCount.set(targetKey, inboundCount.get(targetKey) + 1);
       }
-      if (alias) {
-        const pair = `${p.url} -> ${p.analysis.internalLinkHrefs ? p.analysis.internalLinkHrefs[linkKey] || linkKey : linkKey}`;
-        if (!aliasLinkSeen.has(pair)) {
-          aliasLinkSeen.add(pair);
-          nonCanonicalLinks.push(`${pair} (canonical is ${alias.canonical})`);
-        }
-      }
-      // Only blame the link when it uses the exact redirecting form: a page
-      // linking /pcf/ is not at fault because /pcf redirects to /pcf/.
+      // Blame each exact form the page links, never its slash twin: a page
+      // linking /pcf/ is not at fault because /pcf redirects to /pcf/, and
+      // /old and /old/ redirecting separately are two findings.
       const linkVariants = p.analysis.internalLinkVariants && p.analysis.internalLinkVariants[linkKey];
-      const linkedHref = linkVariants
-        ? linkVariants.find((h) => redirect && sameUrlString(h) === redirect.href)
-        : p.analysis.internalLinkHrefs
-          ? p.analysis.internalLinkHrefs[linkKey]
-          : undefined;
-      if (redirect && (linkVariants ? linkedHref !== undefined : linkedHref === undefined || sameUrlString(linkedHref) === redirect.href)) {
-        const pair = `${p.url} -> ${linkedHref || linkKey}`;
-        if (!redirectLinkSeen.has(pair)) {
-          redirectLinkSeen.add(pair);
-          redirectingLinks.push(`${pair} (${redirect.status} to ${redirect.finalUrl})`);
+      const blames = [];
+      if (linkVariants) {
+        for (const h of linkVariants) {
+          const exact = sameUrlString(h);
+          blames.push({ href: exact, redirect: redirectByExact.get(exact), alias: aliasByExact.get(exact) });
+        }
+      } else {
+        // Analyses without per-variant data (older callers): keyed behavior.
+        const linkedHref = p.analysis.internalLinkHrefs ? p.analysis.internalLinkHrefs[linkKey] : undefined;
+        blames.push({
+          href: linkedHref || linkKey,
+          redirect: redirect && (linkedHref === undefined || sameUrlString(linkedHref) === redirect.href) ? redirect : undefined,
+          alias,
+        });
+      }
+      for (const b of blames) {
+        if (b.alias) {
+          const pair = `${p.url} -> ${b.href}`;
+          if (!aliasLinkSeen.has(pair)) {
+            aliasLinkSeen.add(pair);
+            nonCanonicalLinks.push(`${pair} (canonical is ${b.alias.canonical})`);
+          }
+        }
+        if (b.redirect) {
+          const pair = `${p.url} -> ${b.href}`;
+          if (!redirectLinkSeen.has(pair)) {
+            redirectLinkSeen.add(pair);
+            redirectingLinks.push(`${pair} (${b.redirect.status} to ${b.redirect.finalUrl})`);
+          }
         }
       }
       // Judge each exact form the page links (/docs and /docs/ separately). An

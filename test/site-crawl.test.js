@@ -1285,7 +1285,71 @@ test("agy P2: new error messages keep --baseline keys stable (no nested parenthe
   );
   const broken = report.issues.find((i) => i.id === "sitemap_broken_url");
   for (const u of broken.urls) assert.match(issueItemKey(u), /^https:\/\/example\.com\/(loop)?$/, u);
-  assert.ok(!report.issues.some((i) => i.id === "internal_link_redirect"), "a redirect loop is not a 'link straight to the final URL' case");
+});
+
+test("agy re-review: a link to a redirect loop is broken, not 'link straight to the final URL'", async () => {
+  // A healthy page must actually link the loop, or this proves nothing.
+  const routes = oneSitemapRoutes(
+    {
+      "https://example.com/": html({ links: ["/loop", "/spin"] }),
+      "https://example.com/loop": makeResponse(301, "", { location: "https://example.com/loop" }),
+      "https://example.com/spin": makeResponse(301, "", { location: "https://example.com/spin" }),
+    },
+    ["https://example.com/", "https://example.com/loop"],
+  );
+  const report = await crawlRoutes(routes, { maxLinkProbes: 10 });
+  const ids = report.issues.map((i) => i.id);
+  assert.ok(ids.includes("broken_internal_link"), JSON.stringify(ids));
+  assert.ok(!ids.includes("internal_link_redirect"), JSON.stringify(report.issues));
+});
+
+test("agy re-review: two redirecting forms of one URL are both reported", async () => {
+  const routes = oneSitemapRoutes(
+    {
+      "https://example.com/": html({ links: ["/old", "/old/", "/new"] }),
+      "https://example.com/old": makeResponse(301, "", { location: "/new" }),
+      "https://example.com/old/": makeResponse(301, "", { location: "/new" }),
+      "https://example.com/new": html({ canonical: "https://example.com/new" }),
+    },
+    ["https://example.com/", "https://example.com/new"],
+  );
+  const report = await crawlRoutes(routes, { maxLinkProbes: 10 });
+  const red = report.issues.find((i) => i.id === "internal_link_redirect");
+  assert.equal(red && red.urls.length, 2, JSON.stringify(red));
+});
+
+test("agy re-review: a redirect chain that runs out of hops does not mark its last target broken", async () => {
+  const hops = {};
+  for (let i = 0; i < 7; i++) hops[`https://example.com/r${i}`] = makeResponse(301, "", { location: `/r${i + 1}` });
+  const routes = oneSitemapRoutes(
+    {
+      ...hops,
+      "https://example.com/": html({ links: ["/r6"] }),
+      "https://example.com/r6": html({ canonical: "https://example.com/r6" }),
+    },
+    // /r6 is crawled first (200); /r0 then runs out of hops at /r6 and must not overwrite it.
+    ["https://example.com/", "https://example.com/r6", "https://example.com/r0"],
+  );
+  const report = await crawlRoutes(routes, { maxLinkProbes: 10 });
+  const broken = report.issues.find((i) => i.id === "broken_internal_link");
+  assert.ok(!broken, JSON.stringify(broken));
+});
+
+test("agy re-review: terminal and Markdown print the skipped gap check, not 0", async () => {
+  const routes = {
+    "https://example.com/robots.txt": makeResponse(200, "User-agent: *\nAllow: /\n"),
+    "https://example.com/sitemap.xml": makeResponse(
+      200,
+      "<sitemapindex><sitemap><loc>https://example.com/s1.xml</loc></sitemap><sitemap><loc>https://example.com/s2.xml</loc></sitemap></sitemapindex>",
+    ),
+    "https://example.com/s1.xml": makeResponse(200, "<urlset><url><loc>https://example.com/</loc></url></urlset>"),
+    "https://example.com/s2.xml": makeResponse(500, ""),
+    "https://example.com/": html(),
+  };
+  const report = await crawlRoutes(routes);
+  assert.match(formatTerminal(report), /Link probes:.*not-in-sitemap check skipped \(sitemap only partly read\)/);
+  assert.doesNotMatch(formatTerminal(report), /0 indexable but not in sitemap/);
+  assert.match(formatMarkdown(report), /\| Indexable pages missing from sitemap \| skipped \(sitemap only partly read\) \|/);
 });
 
 test("agy P2: '<!--' inside a script does not swallow the page; base href skips a <base> without href", () => {
@@ -1297,7 +1361,7 @@ test("agy P2: '<!--' inside a script does not swallow the page; base href skips 
   assert.ok(res.internalLinks.includes("https://example.com/docs/start"), JSON.stringify(res.internalLinks));
 });
 
-test("agy P2: tracking parameters do not hide a sitemap gap; skipped gap check is not printed as 0", async () => {
+test("agy P2: tracking parameters do not hide a sitemap gap", async () => {
   const routes = oneSitemapRoutes({
     "https://example.com/": html({ links: ["/new-guide?utm_source=nav"] }),
     "https://example.com/new-guide?utm_source=nav": html({ canonical: "https://example.com/new-guide" }),
