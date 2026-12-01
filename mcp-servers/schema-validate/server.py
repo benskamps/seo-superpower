@@ -72,12 +72,12 @@ SCHEMA_ORG_PREFIXES = (
 # calls out in the documentation. Update by hand when Google revises rules.
 GOOGLE_RICH_RESULT_FIELDS: dict[str, dict[str, list[str]]] = {
     "Article": {
-        "required": ["headline"],
-        # NewsArticle/BlogPosting have stricter rules; Article itself is lax.
-        # `image`, `datePublished`, `author` are required for AMP/top-stories
-        # eligibility and strongly recommended otherwise.
+        # Google's Article docs list no required properties (re-read 2026-12-01);
+        # headline is recommended. Kept in step with scripts/schema-check.js and
+        # scripts/schema-quick.py (test/test_schema_validate_server.py).
+        "required": [],
         "recommended": [
-            "image", "datePublished", "dateModified", "author", "publisher",
+            "headline", "image", "datePublished", "dateModified", "author", "publisher",
         ],
     },
     "Product": {
@@ -136,6 +136,10 @@ GOOGLE_RICH_RESULT_FIELDS: dict[str, dict[str, list[str]]] = {
         ],
     },
 }
+# BlogPosting and NewsArticle are Article subtypes with the same Google rules
+# (the JS and Python validators already treat all three alike).
+GOOGLE_RICH_RESULT_FIELDS["BlogPosting"] = GOOGLE_RICH_RESULT_FIELDS["Article"]
+GOOGLE_RICH_RESULT_FIELDS["NewsArticle"] = GOOGLE_RICH_RESULT_FIELDS["Article"]
 
 # Types where Google requires at-least-one of a set of fields. We surface
 # this as a warning when none of the alternates is present.

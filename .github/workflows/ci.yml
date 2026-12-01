@@ -76,3 +76,8 @@ jobs:
             spec = importlib.util.spec_from_file_location('schema_validate_server', 'mcp-servers/schema-validate/server.py'); \
             mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); \
             print('schema-validate imported OK')"
+
+      # Rule parity with schema-check.js / schema-quick.py. REQUIRE_MCP=1 makes
+      # a missing dependency fail here instead of skipping silently.
+      - name: schema-validate rule parity
+        run: REQUIRE_MCP=1 python3 -m unittest discover -s test -p "test_schema_validate_server.py" -v

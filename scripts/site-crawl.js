@@ -385,6 +385,7 @@ function analyzePageHtml(html, pageUrl) {
   // Internal links (same host)
   const internalLinks = new Set();
   const internalLinkHrefs = Object.create(null);
+  const internalLinkVariants = Object.create(null);
   const aRe = /<a\b[^>]*>/gi;
   let am;
   while ((am = aRe.exec(source)) !== null) {
@@ -403,10 +404,13 @@ function analyzePageHtml(html, pageUrl) {
       // Keep the URL exactly as linked (trailing slash included): probing the
       // normalized key instead would request /pcf for an href of /pcf/ and
       // report the site's own slash redirect as a bad link.
-      if (!(key in internalLinkHrefs)) {
-        resolved.hash = "";
-        internalLinkHrefs[key] = resolved.toString();
-      }
+      resolved.hash = "";
+      const exact = resolved.toString();
+      if (!(key in internalLinkHrefs)) internalLinkHrefs[key] = exact;
+      // /docs and /docs/ share a graph key but are different requests: one can
+      // 404 while the other is fine, so every exact form is kept and checked.
+      if (!internalLinkVariants[key]) internalLinkVariants[key] = [];
+      if (!internalLinkVariants[key].includes(exact)) internalLinkVariants[key].push(exact);
     } catch {
       // ignore malformed href
     }
@@ -433,6 +437,7 @@ function analyzePageHtml(html, pageUrl) {
     schema,
     internalLinks: [...internalLinks],
     internalLinkHrefs,
+    internalLinkVariants,
   };
 }
 
@@ -493,7 +498,13 @@ function decodeBody(buf, maxBytes) {
   return buf.toString("utf8");
 }
 
-async function fetchWithRedirects(url, { fetchImpl, userAgent, timeoutMs, maxBodyBytes = DEFAULT_MAX_BODY_BYTES }) {
+// allowHop(nextUrl) -> "ok" | "robots" | "offsite" is asked before following
+// each redirect. Without it every hop is followed (robots.txt and sitemap
+// discovery, where apex -> www must resolve).
+async function fetchWithRedirects(
+  url,
+  { fetchImpl, userAgent, timeoutMs, maxBodyBytes = DEFAULT_MAX_BODY_BYTES, allowHop = null },
+) {
   let currentUrl = url;
   const chain = [];
 
@@ -543,6 +554,25 @@ async function fetchWithRedirects(url, { fetchImpl, userAgent, timeoutMs, maxBod
         nextUrl = location;
       }
       chain.push({ status, from: currentUrl, to: nextUrl });
+      const verdict = allowHop ? allowHop(nextUrl) : "ok";
+      if (verdict !== "ok") {
+        // Stop here: never fetch a robots-disallowed path, and never crawl
+        // another site because a link bounced there. The redirect itself is
+        // still recorded, so redirect findings keep working.
+        if (res.body && typeof res.body.cancel === "function") res.body.cancel().catch(() => {});
+        return {
+          ok: false,
+          status: verdict === "robots" ? 0 : status,
+          finalUrl: nextUrl,
+          redirected: true,
+          redirectChain: chain,
+          blockedByRobots: verdict === "robots",
+          offsite: verdict === "offsite",
+          error: verdict === "robots" ? `redirects to ${nextUrl}, which robots.txt disallows` : null,
+          headers: {},
+          body: "",
+        };
+      }
       currentUrl = nextUrl;
       continue;
     }
@@ -712,8 +742,13 @@ function sleep(ms) {
 
 function aggregateFindings(pages, siteMeta) {
   const issues = [];
-  const addIssue = (severity, id, message, urls = []) => {
-    issues.push({ severity, id, message, count: urls.length, urls });
+  // `members` (optional) lists every affected item with a stable identity, for
+  // findings whose display line summarizes a group (duplicate titles show 3 of
+  // N pages). --baseline diffs on members when both reports carry them.
+  const addIssue = (severity, id, message, urls = [], members) => {
+    const issue = { severity, id, message, count: urls.length, urls };
+    if (members) issue.members = members;
+    issues.push(issue);
   };
 
   // Buckets
@@ -742,15 +777,18 @@ function aggregateFindings(pages, siteMeta) {
   const titleMap = new Map();
   const descMap = new Map();
   const statusByKey = new Map();
+  const statusByExact = new Map(); // exact URL as requested -> status
+  const robotsBlockedExact = new Set();
 
   for (const p of pages) {
     statusByKey.set(normalizeGraphKey(p.url), p.status);
+    statusByExact.set(sameUrlString(p.url), p.status);
     if (p.finalUrl && p.finalUrl !== p.url) {
       statusByKey.set(normalizeGraphKey(p.finalUrl), p.status);
     }
 
     if (p.blockedByRobots) {
-      robotsConflicts.push(p.url);
+      robotsConflicts.push(p.finalUrl && p.finalUrl !== p.url ? `${p.url} (redirects to ${p.finalUrl})` : p.url);
       continue;
     }
 
@@ -840,15 +878,19 @@ function aggregateFindings(pages, siteMeta) {
 
   // Duplicate titles & descriptions
   const duplicateTitleGroups = [];
+  const duplicateTitleMembers = [];
   for (const group of titleMap.values()) {
     if (group.urls.length >= 2) {
       duplicateTitleGroups.push(`"${group.value}" (${group.urls.length} pages: ${group.urls.slice(0, 3).join(", ")})`);
+      for (const u of group.urls) duplicateTitleMembers.push(`"${group.value}" :: ${u}`);
     }
   }
   const duplicateDescGroups = [];
+  const duplicateDescMembers = [];
   for (const group of descMap.values()) {
     if (group.urls.length >= 2) {
       duplicateDescGroups.push(`"${group.value.slice(0, 60)}..." (${group.urls.length} pages: ${group.urls.slice(0, 3).join(", ")})`);
+      for (const u of group.urls) duplicateDescMembers.push(`"${group.value.slice(0, 60)}..." :: ${u}`);
     }
   }
 
@@ -885,7 +927,14 @@ function aggregateFindings(pages, siteMeta) {
   const gapKeys = new Set();
   for (const probe of probeData.results) {
     const key = normalizeGraphKey(probe.url);
-    statusByKey.set(key, probe.status);
+    statusByExact.set(sameUrlString(probe.url), probe.status);
+    if (probe.blockedByRobots) {
+      // Redirected into a robots-disallowed path: we stopped, so its status is
+      // unknown, not broken.
+      robotsBlockedExact.add(sameUrlString(probe.url));
+      continue;
+    }
+    if (!statusByKey.has(key)) statusByKey.set(key, probe.status);
     if (probe.redirected && probe.finalUrl) {
       const first = probe.redirectChain && probe.redirectChain[0];
       redirectByKey.set(key, {
@@ -955,20 +1004,32 @@ function aggregateFindings(pages, siteMeta) {
       }
       // Only blame the link when it uses the exact redirecting form: a page
       // linking /pcf/ is not at fault because /pcf redirects to /pcf/.
-      const linkedHref = p.analysis.internalLinkHrefs ? p.analysis.internalLinkHrefs[linkKey] : undefined;
-      if (redirect && (linkedHref === undefined || sameUrlString(linkedHref) === redirect.href)) {
+      const linkVariants = p.analysis.internalLinkVariants && p.analysis.internalLinkVariants[linkKey];
+      const linkedHref = linkVariants
+        ? linkVariants.find((h) => redirect && sameUrlString(h) === redirect.href)
+        : p.analysis.internalLinkHrefs
+          ? p.analysis.internalLinkHrefs[linkKey]
+          : undefined;
+      if (redirect && (linkVariants ? linkedHref !== undefined : linkedHref === undefined || sameUrlString(linkedHref) === redirect.href)) {
         const pair = `${p.url} -> ${linkedHref || linkKey}`;
         if (!redirectLinkSeen.has(pair)) {
           redirectLinkSeen.add(pair);
           redirectingLinks.push(`${pair} (${redirect.status} to ${redirect.finalUrl})`);
         }
       }
-      const targetStatus = statusByKey.get(linkKey);
-      if (targetStatus !== undefined && (targetStatus === 0 || targetStatus >= 400)) {
-        const pair = `${p.url} -> ${linkKey}`;
-        if (!brokenLinkSeen.has(pair)) {
-          brokenLinkSeen.add(pair);
-          brokenInternalLinks.push(`${pair} (HTTP ${targetStatus})`);
+      // Judge each exact form the page links (/docs and /docs/ separately);
+      // fall back to the merged key only when that exact URL was never fetched.
+      const variants = (p.analysis.internalLinkVariants && p.analysis.internalLinkVariants[linkKey]) || [linkKey];
+      for (const href of variants) {
+        const exact = sameUrlString(href);
+        if (robotsBlockedExact.has(exact)) continue;
+        const targetStatus = statusByExact.has(exact) ? statusByExact.get(exact) : statusByKey.get(linkKey);
+        if (targetStatus !== undefined && (targetStatus === 0 || targetStatus >= 400)) {
+          const pair = `${p.url} -> ${exact}`;
+          if (!brokenLinkSeen.has(pair)) {
+            brokenLinkSeen.add(pair);
+            brokenInternalLinks.push(`${pair} (HTTP ${targetStatus})`);
+          }
         }
       }
     }
@@ -1042,7 +1103,7 @@ function aggregateFindings(pages, siteMeta) {
   if (missingTitleUrls.length)
     addIssue("critical", "missing_title", "Pages are missing a <title> tag", missingTitleUrls);
   if (duplicateTitleGroups.length)
-    addIssue("critical", "duplicate_title", "Duplicate <title> tags shared across multiple pages", duplicateTitleGroups);
+    addIssue("critical", "duplicate_title", "Duplicate <title> tags shared across multiple pages", duplicateTitleGroups, duplicateTitleMembers);
   if (brokenInternalLinks.length)
     addIssue("critical", "broken_internal_link", "Internal links point to broken (4xx/5xx) pages", brokenInternalLinks);
 
@@ -1060,7 +1121,7 @@ function aggregateFindings(pages, siteMeta) {
   if (missingDescUrls.length)
     addIssue("warning", "missing_description", "Pages are missing <meta name=\"description\">", missingDescUrls);
   if (duplicateDescGroups.length)
-    addIssue("warning", "duplicate_description", "Duplicate <meta name=\"description\"> shared across pages", duplicateDescGroups);
+    addIssue("warning", "duplicate_description", "Duplicate <meta name=\"description\"> shared across pages", duplicateDescGroups, duplicateDescMembers);
   if (longTitleUrls.length)
     addIssue("warning", "long_title", `Titles exceed ${TITLE_MAX} characters (may truncate in SERPs)`, longTitleUrls);
   if (shortTitleUrls.length)
@@ -1198,6 +1259,24 @@ async function runSiteCrawl(targetUrl, options = {}) {
     throw new Error(detail);
   }
 
+  // Every redirect hop is re-checked: stay on this site (apex and www count as
+  // one site) and never step into a path robots.txt disallows.
+  const bareHost = (h) => String(h || "").toLowerCase().replace(/^www\./, "");
+  const siteHost = bareHost(new URL(discovery.effectiveOrigin).hostname);
+  const allowHop = (nextUrl) => {
+    let u;
+    try {
+      u = new URL(nextUrl);
+    } catch {
+      return "offsite";
+    }
+    if (bareHost(u.hostname) !== siteHost) return "offsite";
+    if (discovery.robotsFound && !isAllowed(discovery.robotsParsed.groups, robotsAgent, u.pathname + u.search)) {
+      return "robots";
+    }
+    return "ok";
+  };
+
   const queue = discovery.urls.slice(0, maxPages);
   const results = new Array(queue.length);
   let cursor = 0;
@@ -1232,7 +1311,21 @@ async function runSiteCrawl(targetUrl, options = {}) {
         continue;
       }
 
-      const res = await fetchWithRedirects(url, { fetchImpl, userAgent, timeoutMs, maxBodyBytes });
+      const res = await fetchWithRedirects(url, { fetchImpl, userAgent, timeoutMs, maxBodyBytes, allowHop });
+      if (res.blockedByRobots) {
+        results[idx] = {
+          url,
+          finalUrl: res.finalUrl,
+          status: 0,
+          redirected: true,
+          redirectChain: res.redirectChain,
+          blockedByRobots: true,
+          noindex: false,
+          error: res.error,
+          analysis: null,
+        };
+        continue;
+      }
       const xRobotsNoindex = /\b(?:noindex|none)\b/i.test(res.headers["x-robots-tag"] || "");
       const contentType = (res.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
       const urlExtNonHtml = STATIC_EXT_RE.test(urlPath.split("?")[0]);
@@ -1285,6 +1378,7 @@ async function runSiteCrawl(targetUrl, options = {}) {
     delayMs,
     maxBodyBytes,
     robotsAgent,
+    allowHop,
     maxLinkProbes: options.maxLinkProbes !== undefined ? options.maxLinkProbes : DEFAULT_MAX_LINK_PROBES,
   });
 
@@ -1292,15 +1386,16 @@ async function runSiteCrawl(targetUrl, options = {}) {
 }
 
 async function probeOffSitemapLinks(results, discovery, opts) {
-  const { fetchImpl, userAgent, timeoutMs, concurrency, delayMs, maxLinkProbes, maxBodyBytes, robotsAgent = "*" } = opts;
+  const { fetchImpl, userAgent, timeoutMs, concurrency, delayMs, maxLinkProbes, maxBodyBytes, robotsAgent = "*", allowHop = null } = opts;
   const probes = { results: [], skipped: 0, robotsSkipped: 0 };
   if (!maxLinkProbes || maxLinkProbes <= 0) return probes;
 
+  // Known by exact URL: a sitemap page at /docs/ says nothing about /docs.
   const known = new Set();
   for (const p of results) {
     if (!p) continue;
-    known.add(normalizeGraphKey(p.url));
-    if (p.finalUrl) known.add(normalizeGraphKey(p.finalUrl));
+    known.add(sameUrlString(p.url));
+    if (p.finalUrl) known.add(sameUrlString(p.finalUrl));
   }
 
   const targets = [];
@@ -1308,21 +1403,26 @@ async function probeOffSitemapLinks(results, discovery, opts) {
   for (const p of results) {
     if (!p || !p.analysis) continue;
     for (const key of p.analysis.internalLinks) {
-      if (known.has(key) || queued.has(key)) continue;
-      const href = (p.analysis.internalLinkHrefs && p.analysis.internalLinkHrefs[key]) || key;
-      queued.add(key);
-      let path = "/";
-      try {
-        const u = new URL(href);
-        path = u.pathname + u.search;
-      } catch {
-        continue;
+      const variants = (p.analysis.internalLinkVariants && p.analysis.internalLinkVariants[key]) || [
+        (p.analysis.internalLinkHrefs && p.analysis.internalLinkHrefs[key]) || key,
+      ];
+      for (const href of variants) {
+        const exact = sameUrlString(href);
+        if (known.has(exact) || queued.has(exact)) continue;
+        queued.add(exact);
+        let path = "/";
+        try {
+          const u = new URL(href);
+          path = u.pathname + u.search;
+        } catch {
+          continue;
+        }
+        if (discovery.robotsFound && !isAllowed(discovery.robotsParsed.groups, robotsAgent, path)) {
+          probes.robotsSkipped++;
+          continue;
+        }
+        targets.push(href);
       }
-      if (discovery.robotsFound && !isAllowed(discovery.robotsParsed.groups, robotsAgent, path)) {
-        probes.robotsSkipped++;
-        continue;
-      }
-      targets.push(href);
     }
   }
 
@@ -1334,7 +1434,7 @@ async function probeOffSitemapLinks(results, discovery, opts) {
       const idx = cursor++;
       if (idx >= work.length) break;
       const url = work[idx];
-      const res = await fetchWithRedirects(url, { fetchImpl, userAgent, timeoutMs, maxBodyBytes });
+      const res = await fetchWithRedirects(url, { fetchImpl, userAgent, timeoutMs, maxBodyBytes, allowHop });
       const contentType = (res.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
       const isNonHtml = res.ok && Boolean(contentType) && !contentType.includes("html");
       let metaNoindex = false;
@@ -1357,6 +1457,7 @@ async function probeOffSitemapLinks(results, discovery, opts) {
         redirected: res.redirected,
         redirectChain: res.redirectChain,
         error: res.error,
+        blockedByRobots: Boolean(res.blockedByRobots),
         isNonHtml,
         noindex: metaNoindex || /\b(?:noindex|none)\b/i.test(res.headers["x-robots-tag"] || ""),
         canonical,
@@ -1381,18 +1482,37 @@ function issueItemKey(item, issueId) {
   // uniform_lastmod is one site-wide finding; its text carries the build
   // timestamp, which changes every deploy and is not a new problem.
   if (issueId === "uniform_lastmod") return "uniform_lastmod";
-  return String(item).replace(/\s*\([^()]*\)\s*$/, "").trim();
+  // Annotations are always separated by whitespace; a parenthetical glued to
+  // the URL ("/post(draft)") is part of the URL and must survive.
+  return String(item).replace(/\s+\([^()]*\)\s*$/, "").trim();
 }
 
 function diffReports(baseline, current) {
   if (!baseline || !Array.isArray(baseline.issues)) {
     throw new Error("baseline is not a site-crawl --json report (no issues array)");
   }
+  // Group findings (duplicate titles) diff per member page, but only when both
+  // reports carry members; a baseline from before members existed falls back
+  // to display lines so an upgrade does not read as a wave of changes.
+  const memberIds = new Set();
+  const hasMembers = (report, id) => report.issues.some((i) => i.id === id && Array.isArray(i.members));
+  for (const issue of current.issues) {
+    if (hasMembers(current, issue.id) && (hasMembers(baseline, issue.id) || !baseline.issues.some((i) => i.id === issue.id))) {
+      memberIds.add(issue.id);
+    }
+  }
+  for (const issue of baseline.issues) {
+    if (hasMembers(baseline, issue.id) && !current.issues.some((i) => i.id === issue.id)) memberIds.add(issue.id);
+  }
   const index = (report) => {
     const map = new Map();
     for (const issue of report.issues) {
       const items = new Map();
-      for (const u of issue.urls || []) items.set(issueItemKey(u, issue.id), u);
+      if (memberIds.has(issue.id) && Array.isArray(issue.members)) {
+        for (const m of issue.members) items.set(m, m);
+      } else {
+        for (const u of issue.urls || []) items.set(issueItemKey(u, issue.id), u);
+      }
       map.set(issue.id, { severity: issue.severity, message: issue.message, items });
     }
     return map;

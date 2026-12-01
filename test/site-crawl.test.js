@@ -1032,6 +1032,112 @@ test("hardening: not_in_sitemap lists each page once and skips query-string view
   assert.deepEqual(gaps && gaps.urls, ["https://example.com/en/blog/x"]);
 });
 
+test("hardening: a 404 on /docs is reported even though /docs/ is a healthy sitemap page", async () => {
+  // Codex #5: slash-normalized keys merged /docs and /docs/, so the 404 was never fetched.
+  const routes = oneSitemapRoutes(
+    {
+      "https://example.com/": makeResponse(200, makePageHtml({ links: ["/docs/", "/docs"] }), {
+        "content-type": "text/html",
+      }),
+      "https://example.com/docs/": makeResponse(
+        200,
+        makePageHtml({ canonical: "https://example.com/docs/", links: ["/"] }),
+        { "content-type": "text/html" },
+      ),
+    },
+    ["https://example.com/", "https://example.com/docs/"],
+  );
+  const report = await crawlRoutes(routes, { maxLinkProbes: 10 });
+  const broken = report.issues.find((i) => i.id === "broken_internal_link");
+  assert.ok(broken, JSON.stringify(report.issues.map((i) => i.id)));
+  assert.ok(broken.urls.some((u) => u.includes("-> https://example.com/docs (HTTP 404)")), JSON.stringify(broken.urls));
+  assert.ok(!broken.urls.some((u) => u.includes("/docs/ ")), "the healthy /docs/ link is not blamed");
+});
+
+test("hardening: redirects are not followed into robots-disallowed paths or off-site", async () => {
+  // Codex #10: robots.txt was checked only on the first URL, never on redirect hops.
+  const fetched = [];
+  const routes = oneSitemapRoutes(
+    {
+      "https://example.com/robots.txt": makeResponse(200, "User-agent: *\nDisallow: /private\n"),
+      "https://example.com/": makeResponse(200, makePageHtml({ links: ["/jump", "/chat"] }), {
+        "content-type": "text/html",
+      }),
+      "https://example.com/go": makeResponse(301, "", { location: "/private/page" }),
+      "https://example.com/jump": makeResponse(301, "", { location: "/private/other" }),
+      "https://example.com/private/page": makeResponse(200, makePageHtml()),
+      "https://example.com/private/other": makeResponse(200, makePageHtml()),
+      "https://example.com/chat": makeResponse(302, "", { location: "https://chat.example.net/invite" }),
+      "https://chat.example.net/invite": makeResponse(200, makePageHtml()),
+    },
+    ["https://example.com/", "https://example.com/go"],
+  );
+  const report = await runSiteCrawl("https://example.com", {
+    delayMs: 0,
+    maxLinkProbes: 10,
+    now: Date.parse("2026-11-22T00:00:00Z"),
+    fetchImpl: async (url) => {
+      fetched.push(url);
+      return routes[url] || makeResponse(404);
+    },
+  });
+  assert.ok(!fetched.some((u) => u.includes("/private/")), `fetched a disallowed path: ${fetched}`);
+  assert.ok(!fetched.some((u) => u.includes("chat.example.net")), "followed a redirect off-site");
+  const conflicts = report.issues.find((i) => i.id === "sitemap_robots_conflict");
+  assert.ok(conflicts && conflicts.urls.some((u) => u.startsWith("https://example.com/go")), JSON.stringify(report.issues));
+  // The off-site shortlink is still reported as a redirecting link.
+  const redirects = report.issues.find((i) => i.id === "internal_link_redirect");
+  assert.ok(redirects && redirects.urls.some((u) => u.includes("https://example.com/chat")));
+  assert.ok(!report.issues.some((i) => i.id === "broken_internal_link"), "a robots-blocked hop is not a broken link");
+});
+
+test("hardening: --baseline sees a page joining a duplicate-title group", () => {
+  // Codex #11: the page list sat inside the stripped "(N pages: ...)" annotation.
+  const mk = (pages) => ({
+    summary: { origin: "https://example.com" },
+    issues: [
+      {
+        severity: "critical",
+        id: "duplicate_title",
+        urls: [`"Same Title" (${pages.length} pages: ${pages.slice(0, 3).join(", ")})`],
+        members: pages.map((p) => `"Same Title" :: ${p}`),
+      },
+    ],
+  });
+  const before = mk(["https://example.com/a", "https://example.com/b"]);
+  const after = mk(["https://example.com/a", "https://example.com/b", "https://example.com/c"]);
+  const d = diffReports(before, after);
+  assert.equal(d.introduced.length, 1, JSON.stringify(d));
+  assert.match(d.introduced[0].item, /example\.com\/c/);
+  assert.equal(exitCodeFor({ issues: after.issues, diff: d }, "regression"), 1);
+});
+
+test("hardening: --baseline against a pre-members report does not invent changes", () => {
+  const old = {
+    summary: {},
+    issues: [{ severity: "critical", id: "duplicate_title", urls: ['"Same Title" (2 pages: https://example.com/a, https://example.com/b)'] }],
+  };
+  const cur = {
+    summary: {},
+    issues: [
+      {
+        severity: "critical",
+        id: "duplicate_title",
+        urls: ['"Same Title" (2 pages: https://example.com/a, https://example.com/b)'],
+        members: ['"Same Title" :: https://example.com/a', '"Same Title" :: https://example.com/b'],
+      },
+    ],
+  };
+  const d = diffReports(old, cur);
+  assert.equal(d.introduced.length + d.resolved.length, 0, JSON.stringify(d));
+});
+
+test("hardening: a URL ending in (draft) keeps its identity in --baseline", () => {
+  // Codex #12: the annotation stripper also ate parentheses that belong to the URL.
+  assert.notEqual(issueItemKey("https://example.com/post(draft)"), issueItemKey("https://example.com/post"));
+  assert.equal(issueItemKey("https://example.com/post (72 chars)"), "https://example.com/post");
+});
+
 test("hardening: a new build timestamp is not a uniform_lastmod regression", () => {
   const mk = (ts) => ({
     summary: {},

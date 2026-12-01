@@ -33,6 +33,11 @@ small additions ship as patch releases (`0.3.x`); new skills ship as minor relea
   - robots.txt is matched for the crawler's own token (`seo-superpower-crawler`), not only `*`.
   - File-level gzipped sitemaps (`.xml.gz` served as `application/gzip`) and namespace-prefixed sitemaps (`<sm:urlset>`) parse; impossible lastmod dates like `2026-02-31` are `invalid_lastmod` instead of silently rolling to March 3.
   - `--baseline`: a new build timestamp no longer shows `uniform_lastmod` as one fixed plus one new finding.
+  - Links are checked by the exact URL linked: a 404 on `/docs` is no longer hidden because `/docs/` is a healthy sitemap page.
+  - Every redirect hop is re-checked: the crawler never follows a redirect into a robots-disallowed path (reported as `sitemap_robots_conflict … (redirects to …)`) or off the site (the redirect is still reported; the other site is not fetched).
+  - `--baseline` diffs duplicate-title/description groups per page (`members` in `--json`), so a page joining a duplicate group is a regression; a baseline saved before `members` existed falls back to the old matching instead of reporting a wave of changes. A parenthetical glued to a URL (`/post(draft)`) is no longer stripped as an annotation.
+- **Schema rule parity across all three validators** — the `schema-validate` MCP server also required Article `headline` and had no rules for `BlogPosting`/`NewsArticle`; it now matches `schema-check.js` and `schema-quick.py`, enforced by `test/test_schema_validate_server.py` (run in the `mcp-smoke` CI job with `REQUIRE_MCP=1` so it cannot pass by skipping). `skills/adding-schema-markup/SOURCES.md` no longer lists four Article fields as required.
+- **Docs match the crawler** — `/seo crawl` and `auditing-technical-seo` no longer say every sitemap URL is checked: the sitemap is read in full, `--max-pages` (default 200) are crawled, and a skipped orphan check is reported as "not checked", never "no orphans".
 - **schema validators: removed retired `WebSite.potentialAction` warning** (`scripts/schema-check.js`, `scripts/schema-quick.py`) — Google retired the Sitelinks Searchbox rich result on 2024-11-21; `WebSite` with `name` and `url` now validates cleanly without a false-alarm warning.
 
 ## [0.5.1] — 2026-09-04

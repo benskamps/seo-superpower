@@ -63,7 +63,7 @@ The plugin's `.mcp.json` already references this server. Flip
 `check_required_fields` and the per-type checks inside `validate_jsonld` know
 about the following Google rich-result types:
 
-- `Article` (required: `headline`)
+- `Article`, `BlogPosting`, `NewsArticle` (no required fields per Google; `headline`, `image`, dates and `author` are recommended)
 - `Product` (required: `name`; needs at-least-one of `review` / `aggregateRating` / `offers`)
 - `FAQPage` (required: `mainEntity`)
 - `HowTo` (required: `name`, `step`)
