@@ -390,7 +390,7 @@ Exit codes: `0` no decay, `1` decaying pages found, `2` could not evaluate
 
 ### 8. Site-Wide Sitemap & Internal Link Crawler (`site-crawl.js`)
 
-Pass B companion to `baseline-check.js`. Crawls every URL in `sitemap.xml` (including `<sitemapindex>`) while honoring `robots.txt` and configurable rate limits. Catches site-wide regressions invisible to single-page audits: broken/redirecting sitemap URLs, sitemap+`noindex` and `robots.txt` conflicts, non-HTML sitemap entries, duplicate titles/descriptions, JS-only client shells, per-page JSON-LD errors, `dateModified` GEO freshness coverage, and orphan pages with 0 inbound internal links.
+Pass B companion to `baseline-check.js`. Reads all of `sitemap.xml` (including `<sitemapindex>`, gzipped and namespaced files) and crawls up to `--max-pages` of its URLs while honoring `robots.txt` (on every redirect hop) and configurable rate limits. Catches site-wide regressions invisible to single-page audits: broken/redirecting sitemap URLs, sitemap+`noindex` and `robots.txt` conflicts, non-HTML sitemap entries, duplicate titles/descriptions, JS-only client shells, per-page JSON-LD errors, `dateModified` GEO freshness coverage, and orphan pages with 0 inbound internal links.
 
 ```bash
 # Full site-wide crawl (respects robots.txt, rate-limited)
@@ -543,13 +543,13 @@ Documentation:
 Every script, validator, and skill in `seo-superpower` is guarded by comprehensive offline unit tests and static analysis. Tests run in under 5 seconds with zero network calls:
 
 ```bash
-# 1. Run Node.js unit tests (304 tests across all scripts & fixtures)
+# 1. Run Node.js unit tests (all scripts & fixtures; the runner prints the count)
 node --test test/*.test.js
 
-# 2. Run Python unit tests (49 tests across schema & CI validators)
+# 2. Run Python unit tests (schema & CI validators; the MCP parity test skips unless its deps are installed)
 python -m unittest discover -s test
 
-# 3. Run comprehensive CI integrity validation (94 structural checks)
+# 3. Run CI integrity validation (structural checks)
 python scripts/ci-validate.py
 ```
 
