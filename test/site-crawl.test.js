@@ -898,6 +898,9 @@ test("hardening: an endless streamed body is cut off at the byte cap", async () 
   const report = await crawlRoutes(oneSitemapRoutes({ "https://example.com/": endless }), { maxBodyBytes: 100000 });
   assert.equal(report.pages[0].status, 200);
   assert.ok(pulled < 200000, `read ${pulled} bytes past a 100000-byte cap`);
+  // Antigravity P1-7: without these, a reader that read nothing would also pass.
+  assert.ok(pulled >= 100000, `stopped after ${pulled} bytes, before the cap`);
+  assert.ok(report.pages[0].wordCount > 1000, "the streamed body was not analyzed");
 });
 
 test("hardening: binary sitemap entries are not downloaded into memory", async () => {
@@ -1020,16 +1023,19 @@ test("hardening: not_in_sitemap lists each page once and skips query-string view
   const routes = oneSitemapRoutes({
     "https://example.com/": makeResponse(
       200,
-      makePageHtml({ links: ["/blog/x", "/en/blog/x", "/list?search=&cat=adapters"] }),
+      makePageHtml({ links: ["/blog/x", "/en/blog/x", "/list?search=&cat=adapters", "/post?p=123"] }),
       { "content-type": "text/html" },
     ),
     "https://example.com/blog/x": makeResponse(307, "", { location: "/en/blog/x" }),
     "https://example.com/en/blog/x": page("https://example.com/en/blog/x"),
-    "https://example.com/list?search=&cat=adapters": page("https://example.com/list?search=&cat=adapters"),
+    // A filtered view names the base listing as canonical: not a page of its own.
+    "https://example.com/list?search=&cat=adapters": page("https://example.com/list"),
+    // A query-routed page that names itself canonical IS a page (Antigravity P2).
+    "https://example.com/post?p=123": page("https://example.com/post?p=123"),
   });
   const report = await crawlRoutes(routes, { maxLinkProbes: 10 });
   const gaps = report.issues.find((i) => i.id === "not_in_sitemap");
-  assert.deepEqual(gaps && gaps.urls, ["https://example.com/en/blog/x"]);
+  assert.deepEqual(gaps && gaps.urls.sort(), ["https://example.com/en/blog/x", "https://example.com/post?p=123"]);
 });
 
 test("hardening: a 404 on /docs is reported even though /docs/ is a healthy sitemap page", async () => {
@@ -1136,6 +1142,186 @@ test("hardening: a URL ending in (draft) keeps its identity in --baseline", () =
   // Codex #12: the annotation stripper also ate parentheses that belong to the URL.
   assert.notEqual(issueItemKey("https://example.com/post(draft)"), issueItemKey("https://example.com/post"));
   assert.equal(issueItemKey("https://example.com/post (72 chars)"), "https://example.com/post");
+});
+
+// ---------------------------------------------------------------------------
+// Antigravity review of the hardening (2026-12-01).
+// ---------------------------------------------------------------------------
+
+const html = (opts) => makeResponse(200, makePageHtml(opts), { "content-type": "text/html" });
+
+test("agy P1-1: a link to a robots-blocked sitemap URL is not a broken link", async () => {
+  const routes = oneSitemapRoutes(
+    {
+      "https://example.com/robots.txt": makeResponse(200, "User-agent: *\nDisallow: /private\n"),
+      "https://example.com/": html({ links: ["/go", "/private/x"] }),
+      "https://example.com/go": makeResponse(301, "", { location: "/private/page" }),
+    },
+    ["https://example.com/", "https://example.com/go", "https://example.com/private/x"],
+  );
+  const report = await crawlRoutes(routes, { maxLinkProbes: 10 });
+  assert.ok(!report.issues.some((i) => i.id === "broken_internal_link"), JSON.stringify(report.issues));
+  assert.ok(report.issues.some((i) => i.id === "sitemap_robots_conflict"));
+});
+
+test("agy P1-2/P1-5: orphan and sitemap-gap checks skip when a child sitemap failed or was cut off", async () => {
+  const base = {
+    "https://example.com/robots.txt": makeResponse(200, "User-agent: *\nAllow: /\n"),
+    "https://example.com/sitemap.xml": makeResponse(
+      200,
+      "<sitemapindex><sitemap><loc>https://example.com/s1.xml</loc></sitemap><sitemap><loc>https://example.com/s2.xml</loc></sitemap></sitemapindex>",
+    ),
+    "https://example.com/s1.xml": makeResponse(
+      200,
+      "<urlset><url><loc>https://example.com/</loc></url><url><loc>https://example.com/lonely</loc></url></urlset>",
+    ),
+    "https://example.com/s2.xml": makeResponse(500, ""),
+    "https://example.com/": html({ links: ["/elsewhere"] }),
+    "https://example.com/lonely": html({ canonical: "https://example.com/lonely" }),
+    "https://example.com/elsewhere": html({ canonical: "https://example.com/elsewhere" }),
+  };
+  const report = await crawlRoutes(base, { maxLinkProbes: 10 });
+  const ids = new Set(report.issues.map((i) => i.id));
+  assert.ok(!ids.has("orphan_page"), "s2.xml failed, so the link graph is incomplete");
+  assert.ok(!ids.has("not_in_sitemap"), "/elsewhere may be listed in the unread s2.xml");
+  assert.match(report.summary.orphanCheck, /^skipped/);
+  assert.match(formatTerminal(report), /not-in-sitemap check skipped|skipped \(sitemap only partly read\)/);
+  assert.match(formatMarkdown(report), /skipped \(sitemap only partly read\)/);
+
+  // A sitemap cut off at the byte cap is incomplete too.
+  const big = oneSitemapRoutes({ "https://example.com/": html({ links: ["/elsewhere"] }) }, [
+    "https://example.com/",
+    ...Array.from({ length: 300 }, (_, i) => `https://example.com/p${i}`),
+  ]);
+  const cut = await crawlRoutes(big, { maxBodyBytes: 4000, maxPages: 1 });
+  assert.equal(cut.summary.sitemapComplete, false);
+});
+
+test("agy P1-3: /docs/ linking to a broken /docs is reported", async () => {
+  const routes = oneSitemapRoutes(
+    { "https://example.com/": html({ links: ["/docs/"] }), "https://example.com/docs/": html({ canonical: "https://example.com/docs/", links: ["/", "/docs"] }) },
+    ["https://example.com/", "https://example.com/docs/"],
+  );
+  const report = await crawlRoutes(routes, { maxLinkProbes: 10 });
+  const broken = report.issues.find((i) => i.id === "broken_internal_link");
+  assert.ok(broken && broken.urls.some((u) => u.startsWith("https://example.com/docs/ -> https://example.com/docs ")), JSON.stringify(report.issues));
+});
+
+test("agy P1-4: an unprobed /docs/ does not inherit the 404 of a listed /docs", async () => {
+  const routes = oneSitemapRoutes(
+    { "https://example.com/": html({ links: ["/docs/"] }), "https://example.com/docs": makeResponse(404, "") },
+    ["https://example.com/", "https://example.com/docs"],
+  );
+  const report = await crawlRoutes(routes, { maxLinkProbes: 0 });
+  const broken = report.issues.find((i) => i.id === "broken_internal_link");
+  assert.ok(!broken, JSON.stringify(broken));
+});
+
+test("agy P1-6: apex and www count as one site for sitemap gaps", async () => {
+  // robots.txt answers on the apex; pages live on www.
+  const routes = {
+    "https://example.com/robots.txt": makeResponse(200, "User-agent: *\nAllow: /\nSitemap: https://example.com/sitemap.xml\n"),
+    "https://example.com/sitemap.xml": makeResponse(
+      200,
+      "<urlset><url><loc>https://www.example.com/</loc></url><url><loc>https://example.com/listed</loc></url></urlset>",
+    ),
+    "https://www.example.com/": html({ canonical: "https://www.example.com/", links: ["/hidden", "/listed"] }),
+    "https://example.com/listed": makeResponse(301, "", { location: "https://www.example.com/listed" }),
+    "https://www.example.com/listed": html({ canonical: "https://www.example.com/listed" }),
+    "https://www.example.com/hidden": html({ canonical: "https://www.example.com/hidden" }),
+  };
+  const report = await crawlRoutes(routes, { maxLinkProbes: 10, maxPages: 1 });
+  const gaps = report.issues.find((i) => i.id === "not_in_sitemap");
+  assert.deepEqual(gaps && gaps.urls, ["https://www.example.com/hidden"], JSON.stringify(report.issues));
+});
+
+test("agy P2: redirects to another protocol or port are off-site", async () => {
+  const fetched = [];
+  const routes = oneSitemapRoutes({
+    "https://example.com/": html({ links: ["/a", "/b"] }),
+    "https://example.com/a": makeResponse(302, "", { location: "ftp://example.com/file" }),
+    "https://example.com/b": makeResponse(302, "", { location: "https://example.com:8443/admin" }),
+  });
+  const report = await runSiteCrawl("https://example.com", {
+    delayMs: 0,
+    maxLinkProbes: 10,
+    fetchImpl: async (url) => {
+      fetched.push(url);
+      return routes[url] || makeResponse(404);
+    },
+  });
+  assert.ok(!fetched.some((u) => u.startsWith("ftp:") || u.includes(":8443")), fetched.join(" "));
+  assert.ok(!report.issues.some((i) => i.id === "broken_internal_link"), JSON.stringify(report.issues));
+});
+
+test("agy P2: a page's octet-stream download is not buffered, and a 503 keeps its status when the body fails", async () => {
+  let read = false;
+  const bin = makeResponse(200, "", { "content-type": "application/octet-stream" });
+  bin.text = async () => {
+    read = true;
+    return "x";
+  };
+  const flaky = makeResponse(503, "", { "content-type": "text/html" });
+  flaky.text = async () => {
+    throw new Error("reset");
+  };
+  const routes = oneSitemapRoutes(
+    { "https://example.com/": html(), "https://example.com/app.bin": bin, "https://example.com/flaky": flaky },
+    ["https://example.com/", "https://example.com/app.bin", "https://example.com/flaky"],
+  );
+  const report = await crawlRoutes(routes);
+  assert.equal(read, false);
+  const broken = report.issues.find((i) => i.id === "sitemap_broken_url");
+  assert.ok(broken.urls.some((u) => u.startsWith("https://example.com/flaky (HTTP 503")), JSON.stringify(broken.urls));
+});
+
+test("agy P2: new error messages keep --baseline keys stable (no nested parentheses)", async () => {
+  const stalled = makeResponse(200, "", { "content-type": "text/html" });
+  stalled.text = () => new Promise(() => {});
+  const loop = makeResponse(301, "", { location: "https://example.com/loop" });
+  const report = await crawlRoutes(
+    oneSitemapRoutes({ "https://example.com/": stalled, "https://example.com/loop": loop }, ["https://example.com/", "https://example.com/loop"]),
+    { timeoutMs: 50 },
+  );
+  const broken = report.issues.find((i) => i.id === "sitemap_broken_url");
+  for (const u of broken.urls) assert.match(issueItemKey(u), /^https:\/\/example\.com\/(loop)?$/, u);
+  assert.ok(!report.issues.some((i) => i.id === "internal_link_redirect"), "a redirect loop is not a 'link straight to the final URL' case");
+});
+
+test("agy P2: '<!--' inside a script does not swallow the page; base href skips a <base> without href", () => {
+  const page = makePageHtml({ links: ["start"] })
+    .replace("<head>", '<head><base target="_blank"><base href="/docs/"><script>var s = "<!--";</script>')
+    .replace("</body>", "<!-- note --></body>");
+  const res = analyzePageHtml(page, "https://example.com/guide/x");
+  assert.ok(res.title.length > 0, "title was swallowed");
+  assert.ok(res.internalLinks.includes("https://example.com/docs/start"), JSON.stringify(res.internalLinks));
+});
+
+test("agy P2: tracking parameters do not hide a sitemap gap; skipped gap check is not printed as 0", async () => {
+  const routes = oneSitemapRoutes({
+    "https://example.com/": html({ links: ["/new-guide?utm_source=nav"] }),
+    "https://example.com/new-guide?utm_source=nav": html({ canonical: "https://example.com/new-guide" }),
+  });
+  const report = await crawlRoutes(routes, { maxLinkProbes: 10 });
+  const gaps = report.issues.find((i) => i.id === "not_in_sitemap");
+  assert.ok(gaps && gaps.urls.length === 1, JSON.stringify(report.issues));
+});
+
+test("agy P2: duplicate-title members do not churn when the first page's casing changes", async () => {
+  const mk = async (firstTitle) => {
+    const routes = oneSitemapRoutes(
+      {
+        "https://example.com/": html({ title: firstTitle, canonical: "https://example.com/" }),
+        "https://example.com/b": html({ title: "Shared Title For Two Pages Here", canonical: "https://example.com/b" }),
+      },
+      ["https://example.com/", "https://example.com/b"],
+    );
+    return crawlRoutes(routes);
+  };
+  const before = await mk("Shared Title For Two Pages Here");
+  const after = await mk("SHARED TITLE FOR TWO PAGES HERE");
+  const d = diffReports(before, after);
+  assert.equal(d.introduced.filter((x) => x.id === "duplicate_title").length, 0, JSON.stringify(d.introduced));
 });
 
 test("hardening: a new build timestamp is not a uniform_lastmod regression", () => {

@@ -145,6 +145,32 @@ function normalizeGraphKey(rawUrl) {
   }
 }
 
+// apex and www are one site (example.com and www.example.com).
+function bareHostOf(rawUrl) {
+  try {
+    return new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+
+function sameSite(urlA, urlB) {
+  const a = bareHostOf(urlA);
+  return Boolean(a) && a === bareHostOf(urlB);
+}
+
+// Graph key with the www/apex difference removed, for sitemap membership.
+function siteKey(rawUrl) {
+  const key = normalizeGraphKey(rawUrl);
+  try {
+    const u = new URL(key);
+    u.hostname = u.hostname.toLowerCase().replace(/^www\./, "");
+    return u.toString();
+  } catch {
+    return key;
+  }
+}
+
 function hasQuery(rawUrl) {
   try {
     return new URL(rawUrl).search.length > 1;
@@ -289,20 +315,28 @@ function extractDateModified(html) {
 function analyzePageHtml(html, pageUrl) {
   // Commented-out markup is not part of the page: a commented
   // <meta name="robots" content="noindex"> must not raise a noindex conflict.
-  const source = (typeof html === "string" ? html : "").replace(/<!--[\s\S]*?-->/g, " ");
+  // Scripts are matched first and kept whole, so a "<!--" inside JavaScript
+  // or JSON-LD cannot open a fake comment that swallows the rest of the page.
+  const source = (typeof html === "string" ? html : "").replace(
+    /<script\b[^>]*>[\s\S]*?<\/script>|<!--[\s\S]*?-->/gi,
+    (m) => (m.startsWith("<!--") ? " " : m),
+  );
 
-  // Relative hrefs resolve against <base href> when the page declares one.
+  // Relative hrefs resolve against the first <base> that has an href (HTML
+  // ignores a <base target> without one), looked for outside <script>.
   let linkBase = pageUrl;
-  const baseTag = source.match(/<base\b[^>]*>/i);
-  if (baseTag) {
-    const baseHref = (parseAttributes(baseTag[0]).href || "").trim();
-    if (baseHref) {
-      try {
-        linkBase = new URL(baseHref, pageUrl).toString();
-      } catch {
-        linkBase = pageUrl;
-      }
+  const markupOnly = source.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ");
+  const baseRe = /<base\b[^>]*>/gi;
+  let bm;
+  while ((bm = baseRe.exec(markupOnly)) !== null) {
+    const baseHref = (parseAttributes(bm[0]).href || "").trim();
+    if (!baseHref) continue;
+    try {
+      linkBase = new URL(baseHref, pageUrl).toString();
+    } catch {
+      linkBase = pageUrl;
     }
+    break;
   }
 
   // Title
@@ -447,7 +481,9 @@ function analyzePageHtml(html, pageUrl) {
 
 // Only bodies we can analyze are downloaded; a PDF or video listed in a
 // sitemap is classified from its content-type without buffering it.
-const READABLE_TYPE_RE = /html|xml|text\/|json|gzip|octet-stream/i;
+const READABLE_TYPE_RE = /html|xml|text\/|json/i;
+// Sitemap files may also arrive as a compressed or generic binary download.
+const SITEMAP_TYPE_RE = /html|xml|text\/|json|gzip|compressed|octet-stream/i;
 
 function isGzipBytes(buf) {
   return buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
@@ -456,9 +492,10 @@ function isGzipBytes(buf) {
 // Read a response body with a hard byte cap, racing the request deadline so a
 // server that sends headers and then stalls cannot hang the crawl.
 async function readBody(res, { maxBytes, deadline }) {
+  let reader = null;
   const read = (async () => {
     if (res.body && typeof res.body.getReader === "function") {
-      const reader = res.body.getReader();
+      reader = res.body.getReader();
       const chunks = [];
       let size = 0;
       let truncated = false;
@@ -487,7 +524,11 @@ async function readBody(res, { maxBytes, deadline }) {
     const buf = Buffer.from(await res.text(), "utf8");
     return { buf: buf.subarray(0, maxBytes), truncated: buf.length > maxBytes };
   })();
-  return Promise.race([read, deadline]);
+  return Promise.race([read, deadline]).catch((err) => {
+    // On timeout, release the stream instead of leaving it locked and open.
+    if (reader) reader.cancel().catch(() => {});
+    throw err;
+  });
 }
 
 function decodeBody(buf, maxBytes) {
@@ -503,7 +544,14 @@ function decodeBody(buf, maxBytes) {
 // discovery, where apex -> www must resolve).
 async function fetchWithRedirects(
   url,
-  { fetchImpl, userAgent, timeoutMs, maxBodyBytes = DEFAULT_MAX_BODY_BYTES, allowHop = null },
+  {
+    fetchImpl,
+    userAgent,
+    timeoutMs,
+    maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
+    allowHop = null,
+    readTypeRe = READABLE_TYPE_RE,
+  },
 ) {
   let currentUrl = url;
   const chain = [];
@@ -573,6 +621,8 @@ async function fetchWithRedirects(
           body: "",
         };
       }
+      // Release the redirect's body so the connection is not held open.
+      if (res.body && typeof res.body.cancel === "function") res.body.cancel().catch(() => {});
       currentUrl = nextUrl;
       continue;
     }
@@ -585,7 +635,7 @@ async function fetchWithRedirects(
 
     let body = "";
     let truncated = false;
-    if (contentType && !READABLE_TYPE_RE.test(contentType)) {
+    if (contentType && !readTypeRe.test(contentType)) {
       // Binary resource: classify from the header, never download it.
       if (res.body && typeof res.body.cancel === "function") res.body.cancel().catch(() => {});
     } else {
@@ -596,16 +646,18 @@ async function fetchWithRedirects(
       } catch (err) {
         clearTimeout(timer);
         // A body we could not read is a failed fetch, not an empty success.
+        // A real 4xx/5xx keeps its own status: that is the more useful fact.
+        // Error texts carry no parentheses so --baseline keys stay stable.
         return {
           ok: false,
-          status: 0,
+          status: status >= 400 ? status : 0,
           finalUrl: currentUrl,
           redirected: chain.length > 0,
           redirectChain: chain,
           error:
             err && err.name === "AbortError"
-              ? `timeout after ${timeoutMs}ms (reading body)`
-              : `body read failed: ${String((err && err.message) || err)}`,
+              ? `timeout after ${timeoutMs}ms while reading body`
+              : `body read failed: ${String((err && err.message) || err).replace(/[()]/g, "")}`,
           headers,
           body: "",
         };
@@ -634,7 +686,7 @@ async function fetchWithRedirects(
     finalUrl: currentUrl,
     redirected: true,
     redirectChain: chain,
-    error: `too many redirects (>${MAX_REDIRECT_HOPS})`,
+    error: `too many redirects, more than ${MAX_REDIRECT_HOPS}`,
     headers: {},
     body: "",
   };
@@ -679,18 +731,27 @@ async function discoverSitemapUrls(
   let truncated = false;
 
   async function loadSitemap(smUrl, depth) {
-    if (depth > 2 || visitedSitemaps.has(smUrl)) return;
-    if (discoveredUrls.length >= maxSitemapUrls || visitedSitemaps.size >= maxSitemapFiles) {
+    if (visitedSitemaps.has(smUrl)) return;
+    // Every skipped file is a hole in the URL list, so each one marks the
+    // read incomplete (nesting deeper than 2, or past a cap).
+    if (depth > 2 || discoveredUrls.length >= maxSitemapUrls || visitedSitemaps.size >= maxSitemapFiles) {
       truncated = true;
       return;
     }
     visitedSitemaps.add(smUrl);
 
-    const res = await fetchWithRedirects(smUrl, { fetchImpl, userAgent, timeoutMs, maxBodyBytes });
+    const res = await fetchWithRedirects(smUrl, {
+      fetchImpl,
+      userAgent,
+      timeoutMs,
+      maxBodyBytes,
+      readTypeRe: SITEMAP_TYPE_RE,
+    });
     if (!res.ok) {
-      sitemapErrors.push(`Failed to fetch sitemap ${smUrl}: HTTP ${res.status}${res.error ? ` (${res.error})` : ""}`);
+      sitemapErrors.push(`Failed to fetch sitemap ${smUrl}: HTTP ${res.status}${res.error ? `, ${res.error}` : ""}`);
       return;
     }
+    if (res.truncated) truncated = true; // body cut at the byte cap: the tail is unread
     const parsed = extractSitemapXml(res.body);
     if (parsed.kind === "index") {
       for (const child of parsed.locs) {
@@ -781,15 +842,20 @@ function aggregateFindings(pages, siteMeta) {
   const robotsBlockedExact = new Set();
 
   for (const p of pages) {
+    if (p.blockedByRobots) {
+      // Not fetched (or stopped at a disallowed hop): its status is unknown,
+      // so links to it are neither broken nor fine.
+      robotsBlockedExact.add(sameUrlString(p.url));
+      if (p.finalUrl) robotsBlockedExact.add(sameUrlString(p.finalUrl));
+      robotsConflicts.push(p.finalUrl && p.finalUrl !== p.url ? `${p.url} (redirects to ${p.finalUrl})` : p.url);
+      continue;
+    }
+
     statusByKey.set(normalizeGraphKey(p.url), p.status);
     statusByExact.set(sameUrlString(p.url), p.status);
     if (p.finalUrl && p.finalUrl !== p.url) {
       statusByKey.set(normalizeGraphKey(p.finalUrl), p.status);
-    }
-
-    if (p.blockedByRobots) {
-      robotsConflicts.push(p.finalUrl && p.finalUrl !== p.url ? `${p.url} (redirects to ${p.finalUrl})` : p.url);
-      continue;
+      statusByExact.set(sameUrlString(p.finalUrl), p.status);
     }
 
     if (p.status === 0 || p.status >= 400) {
@@ -879,18 +945,21 @@ function aggregateFindings(pages, siteMeta) {
   // Duplicate titles & descriptions
   const duplicateTitleGroups = [];
   const duplicateTitleMembers = [];
-  for (const group of titleMap.values()) {
+  // members key on the case-folded grouping key, so a casing change on the
+  // first page of a group does not churn every member in --baseline.
+  for (const [groupKey, group] of titleMap.entries()) {
     if (group.urls.length >= 2) {
       duplicateTitleGroups.push(`"${group.value}" (${group.urls.length} pages: ${group.urls.slice(0, 3).join(", ")})`);
-      for (const u of group.urls) duplicateTitleMembers.push(`"${group.value}" :: ${u}`);
+      for (const u of group.urls) duplicateTitleMembers.push(`"${groupKey}" :: ${u}`);
     }
   }
   const duplicateDescGroups = [];
   const duplicateDescMembers = [];
-  for (const group of descMap.values()) {
+  for (const [groupKey, group] of descMap.entries()) {
     if (group.urls.length >= 2) {
       duplicateDescGroups.push(`"${group.value.slice(0, 60)}..." (${group.urls.length} pages: ${group.urls.slice(0, 3).join(", ")})`);
-      for (const u of group.urls) duplicateDescMembers.push(`"${group.value.slice(0, 60)}..." :: ${u}`);
+      // The full description, not the 60-char display prefix: two groups can share a prefix.
+      for (const u of group.urls) duplicateDescMembers.push(`"${groupKey}" :: ${u}`);
     }
   }
 
@@ -898,7 +967,9 @@ function aggregateFindings(pages, siteMeta) {
   const probeData = siteMeta.linkProbes || { results: [], skipped: 0, robotsSkipped: 0 };
   const redirectByKey = new Map(); // link key -> { finalKey, finalUrl, status }
   for (const p of pages) {
-    if (p.redirected && p.finalUrl && !p.blockedByRobots) {
+    // status 0 = the redirect chain failed (a loop): that is a broken URL, not
+    // a "link straight to the final URL" case.
+    if (p.redirected && p.finalUrl && !p.blockedByRobots && p.status !== 0) {
       const first = p.redirectChain && p.redirectChain[0];
       redirectByKey.set(normalizeGraphKey(p.url), {
         href: sameUrlString(p.url),
@@ -916,11 +987,15 @@ function aggregateFindings(pages, siteMeta) {
   }
   // Every URL the sitemap lists, crawled or not. "Missing from the sitemap"
   // must be judged against this, not against the --max-pages crawl sample.
-  const listedKeys = new Set(sitemapPageKeys);
-  for (const u of siteMeta.urls || []) listedKeys.add(normalizeGraphKey(u));
+  // Keys here ignore a leading "www." so a sitemap listing apex URLs still
+  // matches links on www pages (and vice versa): one site, two hostnames.
+  const listedKeys = new Set([...sitemapPageKeys].map(siteKey));
+  for (const u of siteMeta.urls || []) listedKeys.add(siteKey(u));
+  for (const p of pages) if (p.finalUrl && !p.blockedByRobots) listedKeys.add(siteKey(p.finalUrl));
   const sitemapComplete = siteMeta.sitemapComplete !== false;
   const sitemapTotal = Array.isArray(siteMeta.urls) ? siteMeta.urls.length : pages.length;
-  const fullCrawl = pages.length >= sitemapTotal;
+  // A failed or cut-off child sitemap means the URL list itself is partial.
+  const fullCrawl = sitemapComplete && pages.length >= sitemapTotal;
   const siteHost = siteMeta.effectiveOrigin || (pages[0] && pages[0].url);
   const notInSitemapUrls = [];
   const aliasByKey = new Map(); // link key -> canonical sitemap page it duplicates
@@ -935,7 +1010,7 @@ function aggregateFindings(pages, siteMeta) {
       continue;
     }
     if (!statusByKey.has(key)) statusByKey.set(key, probe.status);
-    if (probe.redirected && probe.finalUrl) {
+    if (probe.redirected && probe.finalUrl && probe.status !== 0) {
       const first = probe.redirectChain && probe.redirectChain[0];
       redirectByKey.set(key, {
         href: sameUrlString(probe.url),
@@ -947,7 +1022,12 @@ function aggregateFindings(pages, siteMeta) {
     const finalKey = normalizeGraphKey(probe.finalUrl || probe.url);
     const canonicalKey = probe.canonical ? normalizeGraphKey(probe.canonical) : null;
     const isOk = probe.status >= 200 && probe.status < 300 && !probe.isNonHtml;
-    if (isOk && canonicalKey && canonicalKey !== finalKey && listedKeys.has(canonicalKey)) {
+    const finalUrl = probe.finalUrl || probe.url;
+    // Tracking parameters are noise; a query left after removing them is a
+    // parameterized view, unless the page names itself canonical.
+    const isQueryView =
+      hasQuery(normalizeGraphKey(finalUrl)) && !(probe.canonical && sameUrlString(probe.canonical) === sameUrlString(finalUrl));
+    if (isOk && canonicalKey && canonicalKey !== finalKey && listedKeys.has(siteKey(canonicalKey))) {
       // e.g. /labs/x/index.html canonicalizing to /labs/x/ (which IS in the
       // sitemap): not a sitemap gap, just a link to a duplicate URL.
       aliasByKey.set(key, { canonicalKey, canonical: probe.canonical, href: sameUrlString(probe.url) });
@@ -957,16 +1037,16 @@ function aggregateFindings(pages, siteMeta) {
       !probe.noindex &&
       // A shortlink that redirects off-site (e.g. /chat -> Discord) is not a
       // page this site's sitemap should list.
-      (!siteHost || isSameHost(probe.finalUrl || probe.url, siteHost)) &&
-      !listedKeys.has(finalKey) &&
-      !(canonicalKey && listedKeys.has(canonicalKey)) &&
+      (!siteHost || sameSite(finalUrl, siteHost)) &&
+      !listedKeys.has(siteKey(finalKey)) &&
+      !(canonicalKey && listedKeys.has(siteKey(canonicalKey))) &&
       // ?search=&filter=... is a parameterized view of a listed page, not a
       // page that belongs in the sitemap on its own.
-      !hasQuery(probe.finalUrl || probe.url) &&
+      !isQueryView &&
       // Two links that redirect to one page are one sitemap gap, not two.
-      !gapKeys.has(finalKey)
+      !gapKeys.has(siteKey(finalKey))
     ) {
-      gapKeys.add(finalKey);
+      gapKeys.add(siteKey(finalKey));
       notInSitemapUrls.push(probe.finalUrl || probe.url);
     }
   }
@@ -991,8 +1071,9 @@ function aggregateFindings(pages, siteMeta) {
       const redirect = redirectByKey.get(linkKey);
       const alias = aliasByKey.get(linkKey);
       const targetKey = redirect ? redirect.finalKey : alias ? alias.canonicalKey : linkKey;
-      if (targetKey === sourceKey) continue; // self-link doesn't count as inbound
-      if (inboundCount.has(targetKey)) {
+      // A self-link earns no inbound credit, but it is still checked below: on
+      // /docs/, a link to /docs shares this page's key and can be a 404.
+      if (targetKey !== sourceKey && inboundCount.has(targetKey)) {
         inboundCount.set(targetKey, inboundCount.get(targetKey) + 1);
       }
       if (alias) {
@@ -1017,13 +1098,19 @@ function aggregateFindings(pages, siteMeta) {
           redirectingLinks.push(`${pair} (${redirect.status} to ${redirect.finalUrl})`);
         }
       }
-      // Judge each exact form the page links (/docs and /docs/ separately);
-      // fall back to the merged key only when that exact URL was never fetched.
-      const variants = (p.analysis.internalLinkVariants && p.analysis.internalLinkVariants[linkKey]) || [linkKey];
-      for (const href of variants) {
+      // Judge each exact form the page links (/docs and /docs/ separately). An
+      // exact URL that was never fetched (probe budget spent) is unknown: it
+      // must not inherit the status of its slash twin. Only analyses without
+      // per-variant data fall back to the merged key.
+      const variants = (p.analysis.internalLinkVariants && p.analysis.internalLinkVariants[linkKey]) || null;
+      for (const href of variants || [linkKey]) {
         const exact = sameUrlString(href);
         if (robotsBlockedExact.has(exact)) continue;
-        const targetStatus = statusByExact.has(exact) ? statusByExact.get(exact) : statusByKey.get(linkKey);
+        const targetStatus = statusByExact.has(exact)
+          ? statusByExact.get(exact)
+          : variants
+            ? undefined
+            : statusByKey.get(linkKey);
         if (targetStatus !== undefined && (targetStatus === 0 || targetStatus >= 400)) {
           const pair = `${p.url} -> ${exact}`;
           if (!brokenLinkSeen.has(pair)) {
@@ -1080,7 +1167,9 @@ function aggregateFindings(pages, siteMeta) {
   const orphanUrls = [];
   const orphanCheck = fullCrawl
     ? "ran"
-    : `skipped (partial crawl: ${pages.length} of ${sitemapTotal} sitemap URLs)`;
+    : !sitemapComplete
+      ? "skipped (sitemap only partly read)"
+      : `skipped (partial crawl: ${pages.length} of ${sitemapTotal} sitemap URLs)`;
   const homeKey = normalizeGraphKey(`${siteMeta.effectiveOrigin}/`);
   if (fullCrawl) {
     for (const [key, count] of inboundCount.entries()) {
@@ -1262,7 +1351,9 @@ async function runSiteCrawl(targetUrl, options = {}) {
   // Every redirect hop is re-checked: stay on this site (apex and www count as
   // one site) and never step into a path robots.txt disallows.
   const bareHost = (h) => String(h || "").toLowerCase().replace(/^www\./, "");
-  const siteHost = bareHost(new URL(discovery.effectiveOrigin).hostname);
+  const siteUrl = new URL(discovery.effectiveOrigin);
+  const siteHost = bareHost(siteUrl.hostname);
+  const sitePort = siteUrl.port; // "" for the default port of http/https
   const allowHop = (nextUrl) => {
     let u;
     try {
@@ -1270,6 +1361,10 @@ async function runSiteCrawl(targetUrl, options = {}) {
     } catch {
       return "offsite";
     }
+    // Another scheme (ftp:, ws:) or another port is another service, even on
+    // the same hostname. http <-> https on default ports stays on-site.
+    if (u.protocol !== "http:" && u.protocol !== "https:") return "offsite";
+    if (u.port !== sitePort) return "offsite";
     if (bareHost(u.hostname) !== siteHost) return "offsite";
     if (discovery.robotsFound && !isAllowed(discovery.robotsParsed.groups, robotsAgent, u.pathname + u.search)) {
       return "robots";
@@ -1596,7 +1691,7 @@ function formatTerminal(report) {
   lines.push(`Sitemap URLs:  ${s.sitemapUrls}${s.sitemapComplete === false ? " (sitemap only partly read; not-in-sitemap check skipped)" : ""}`);
   lines.push(`Orphan pages:  ${s.orphanCheck && s.orphanCheck !== "ran" ? s.orphanCheck : s.orphanPages}`);
   lines.push(
-    `Link probes:   ${s.linksProbed} off-sitemap internal links checked${s.linkProbesSkipped ? ` (${s.linkProbesSkipped} more skipped; raise --max-link-probes)` : ""}, ${s.notInSitemap} indexable but not in sitemap`,
+    `Link probes:   ${s.linksProbed} off-sitemap internal links checked${s.linkProbesSkipped ? ` (${s.linkProbesSkipped} more skipped; raise --max-link-probes)` : ""}, ${s.notInSitemapCheck && s.notInSitemapCheck !== "ran" ? `not-in-sitemap check ${s.notInSitemapCheck}` : `${s.notInSitemap} indexable but not in sitemap`}`,
   );
   lines.push("");
 
@@ -1661,7 +1756,7 @@ function formatMarkdown(report) {
   lines.push(`| Sitemap URLs | ${s.sitemapUrls}${s.sitemapComplete === false ? " (partly read; not-in-sitemap check skipped)" : ""} |`);
   lines.push(`| Orphan sitemap pages | ${s.orphanCheck && s.orphanCheck !== "ran" ? s.orphanCheck : s.orphanPages} |`);
   lines.push(`| Off-sitemap links probed | ${s.linksProbed}${s.linkProbesSkipped ? ` (+${s.linkProbesSkipped} skipped)` : ""} |`);
-  lines.push(`| Indexable pages missing from sitemap | ${s.notInSitemap} |`);
+  lines.push(`| Indexable pages missing from sitemap | ${s.notInSitemapCheck && s.notInSitemapCheck !== "ran" ? s.notInSitemapCheck : s.notInSitemap} |`);
   lines.push("");
 
   if (report.diff) lines.push(...formatDiffLines(report.diff, { markdown: true }));

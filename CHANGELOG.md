@@ -36,6 +36,17 @@ small additions ship as patch releases (`0.3.x`); new skills ship as minor relea
   - Links are checked by the exact URL linked: a 404 on `/docs` is no longer hidden because `/docs/` is a healthy sitemap page.
   - Every redirect hop is re-checked: the crawler never follows a redirect into a robots-disallowed path (reported as `sitemap_robots_conflict … (redirects to …)`) or off the site (the redirect is still reported; the other site is not fetched).
   - `--baseline` diffs duplicate-title/description groups per page (`members` in `--json`), so a page joining a duplicate group is a regression; a baseline saved before `members` existed falls back to the old matching instead of reporting a wave of changes. A parenthetical glued to a URL (`/post(draft)`) is no longer stripped as an annotation.
+- **site-crawl: fixes from the Antigravity outside review** of the hardening above (7 P1, 11 P2 raised; every one fixed here was first reproduced as a failing test):
+  - A link to a robots-blocked sitemap URL is no longer a critical `broken_internal_link (HTTP 0)`; its status is unknown, not broken.
+  - A failed or cut-off child sitemap (HTTP error, byte cap, nesting deeper than 2) marks the sitemap partly read, so the orphan and not-in-sitemap checks skip, and terminal/Markdown print "skipped" instead of `0`.
+  - On `/docs/`, a link to a broken `/docs` is reported (the self-link shortcut skipped it); an unprobed `/docs/` no longer inherits the 404 of a listed `/docs`.
+  - apex and `www` are one site for sitemap membership and redirect hops; another scheme (`ftp:`) or port is off-site.
+  - Page fetches no longer buffer `application/octet-stream`/`gzip` downloads (only sitemap fetches read those); a 503 whose body fails keeps its 503; redirect and timed-out bodies are released.
+  - A redirect loop is no longer also reported as "link straight to the final URL"; error texts carry no parentheses, so `--baseline` keys stay stable.
+  - `<!--` inside a script no longer swallows the page; `<base>` uses the first one with an `href`.
+  - Tracking parameters (`?utm_source=`) no longer hide a sitemap gap; a query-routed page that names itself canonical (`?p=123`) is checked like any page.
+  - Duplicate-group `members` key on the case-folded full value, so a casing change or a shared 60-char prefix does not churn `--baseline`.
+  - The streamed-body test now fails if the reader stops before the cap (checked with a mutant).
 - **Schema rule parity across all three validators** — the `schema-validate` MCP server also required Article `headline` and had no rules for `BlogPosting`/`NewsArticle`; it now matches `schema-check.js` and `schema-quick.py`, enforced by `test/test_schema_validate_server.py` (run in the `mcp-smoke` CI job with `REQUIRE_MCP=1` so it cannot pass by skipping). `skills/adding-schema-markup/SOURCES.md` no longer lists four Article fields as required.
 - **Docs match the crawler** — `/seo crawl` and `auditing-technical-seo` no longer say every sitemap URL is checked: the sitemap is read in full, `--max-pages` (default 200) are crawled, and a skipped orphan check is reported as "not checked", never "no orphans".
 - **schema validators: removed retired `WebSite.potentialAction` warning** (`scripts/schema-check.js`, `scripts/schema-quick.py`) — Google retired the Sitelinks Searchbox rich result on 2024-11-21; `WebSite` with `name` and `url` now validates cleanly without a false-alarm warning.

@@ -24,7 +24,7 @@ Notes / quirks:
     fetch `https://schema.org/` once and cache it in-process. Offline runs
     will warn but still proceed with shallow validation.
   * The required-fields mapping is hardcoded for 9 common rich-result types
-    (Article, Product, FAQPage, HowTo, BreadcrumbList, Organization, Recipe,
+    (Article, BlogPosting, NewsArticle, Product, FAQPage, HowTo, BreadcrumbList, Organization, Recipe,
     Event, JobPosting). It mirrors Google Search Central documentation and
     must be updated by hand when Google revises the rules.
   * `extruct` returns OpenGraph and Twitter as flat dicts (not lists). We
@@ -608,7 +608,7 @@ async def check_required_fields(
 ) -> dict[str, Any]:
     """Check Google's required + recommended fields for rich-result eligibility.
 
-    Supports: Article, Product, FAQPage, HowTo, BreadcrumbList,
+    Supports: Article, BlogPosting, NewsArticle, Product, FAQPage, HowTo, BreadcrumbList,
     Organization, Recipe, Event, JobPosting.
 
     Args:
