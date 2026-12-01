@@ -45,6 +45,7 @@
  *   2 — Bad arguments, unreachable origin, or empty/unparseable sitemap
  */
 
+const zlib = require("node:zlib");
 const { parseRobots, isAllowed, normalizeUrl } = require("./baseline-check.js");
 const { validateJsonLd } = require("./schema-check.js");
 
@@ -55,6 +56,16 @@ const DEFAULT_DELAY_MS = 100;
 const DEFAULT_TIMEOUT_MS = 10000;
 const MAX_REDIRECT_HOPS = 5;
 const DEFAULT_MAX_LINK_PROBES = 100;
+// The sitemap is read in full (not just the first --max-pages URLs) so that
+// "is this page in the sitemap?" is answered against the whole list. These
+// caps bound that read on very large sites (50,000 is the per-file limit in
+// the sitemaps.org protocol); past them the sitemap set is marked incomplete
+// and not_in_sitemap is skipped rather than guessed.
+const MAX_SITEMAP_URLS = 50000;
+const MAX_SITEMAP_FILES = 50;
+// Byte cap per response body. 52 MB covers the sitemaps.org per-file limit
+// (50 MB uncompressed); HTML pages are far below it.
+const DEFAULT_MAX_BODY_BYTES = 52 * 1024 * 1024;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const UNIFORM_LASTMOD_MIN_URLS = 10;
 const UNIFORM_LASTMOD_SHARE = 0.9;
@@ -134,6 +145,14 @@ function normalizeGraphKey(rawUrl) {
   }
 }
 
+function hasQuery(rawUrl) {
+  try {
+    return new URL(rawUrl).search.length > 1;
+  } catch {
+    return false;
+  }
+}
+
 function sameUrlString(rawUrl) {
   try {
     const u = new URL(rawUrl);
@@ -161,6 +180,14 @@ function isSameHost(urlA, urlB) {
 function extractSitemapXml(xmlText) {
   if (typeof xmlText !== "string" || !xmlText.trim()) {
     return { kind: "empty", locs: [] };
+  }
+  // <sm:urlset xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9"> is the
+  // same document as <urlset>. Drop only the prefix bound to the sitemap
+  // namespace, so extension elements like <image:loc> never pose as <loc>.
+  const nsPrefix = xmlText.match(/xmlns:([A-Za-z_][\w.-]*)\s*=\s*["']https?:\/\/www\.sitemaps\.org\/schemas\/sitemap\/0\.9\/?["']/i);
+  if (nsPrefix) {
+    const p = nsPrefix[1].replace(/[.]/g, "[.]");
+    xmlText = xmlText.replace(new RegExp(`<(/?)${p}:`, "g"), "<$1");
   }
   const isIndex = /<sitemapindex[\s>]/i.test(xmlText);
   const isUrlset = /<urlset[\s>]/i.test(xmlText);
@@ -204,8 +231,29 @@ const W3C_DATETIME_RE =
 
 function parseLastmod(raw) {
   if (!raw || !W3C_DATETIME_RE.test(raw)) return null;
+  // Date.parse rolls impossible dates forward (2026-02-31 becomes March 3),
+  // so check the calendar fields before trusting it.
+  const month = raw.length >= 7 ? Number(raw.slice(5, 7)) : 1;
+  const day = raw.length >= 10 ? Number(raw.slice(8, 10)) : 1;
+  const year = Number(raw.slice(0, 4));
+  if (month < 1 || month > 12) return null;
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  if (day < 1 || day > daysInMonth) return null;
+  if (raw.length > 10) {
+    const hh = Number(raw.slice(11, 13));
+    const mi = Number(raw.slice(14, 16));
+    const ss = raw.length > 16 && raw[16] === ":" ? Number(raw.slice(17, 19)) : 0;
+    if (hh > 23 || mi > 59 || ss > 59) return null;
+  }
   const t = Date.parse(raw.length === 4 ? `${raw}-01-01` : raw.length === 7 ? `${raw}-01` : raw);
   return Number.isFinite(t) ? t : null;
+}
+
+// robots.txt matches groups by product token: "seo-superpower-crawler/0.6 (+url)"
+// is the "seo-superpower-crawler" agent.
+function robotsAgentToken(userAgent) {
+  const token = String(userAgent || "").trim().split(/[\/\s]/)[0];
+  return token || "*";
 }
 
 // Pull the newest JSON-LD dateModified value from a page (any node, any depth).
@@ -239,7 +287,23 @@ function extractDateModified(html) {
 // ---------------------------------------------------------------------------
 
 function analyzePageHtml(html, pageUrl) {
-  const source = typeof html === "string" ? html : "";
+  // Commented-out markup is not part of the page: a commented
+  // <meta name="robots" content="noindex"> must not raise a noindex conflict.
+  const source = (typeof html === "string" ? html : "").replace(/<!--[\s\S]*?-->/g, " ");
+
+  // Relative hrefs resolve against <base href> when the page declares one.
+  let linkBase = pageUrl;
+  const baseTag = source.match(/<base\b[^>]*>/i);
+  if (baseTag) {
+    const baseHref = (parseAttributes(baseTag[0]).href || "").trim();
+    if (baseHref) {
+      try {
+        linkBase = new URL(baseHref, pageUrl).toString();
+      } catch {
+        linkBase = pageUrl;
+      }
+    }
+  }
 
   // Title
   const titleMatch = source.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
@@ -330,7 +394,7 @@ function analyzePageHtml(html, pageUrl) {
       continue;
     }
     try {
-      const resolved = new URL(href, pageUrl);
+      const resolved = new URL(href, linkBase);
       if (resolved.protocol !== "http:" && resolved.protocol !== "https:") continue;
       if (!isSameHost(resolved.toString(), pageUrl)) continue;
       if (STATIC_EXT_RE.test(resolved.pathname)) continue;
@@ -376,13 +440,74 @@ function analyzePageHtml(html, pageUrl) {
 // Fetching with manual redirect tracking & timeout
 // ---------------------------------------------------------------------------
 
-async function fetchWithRedirects(url, { fetchImpl, userAgent, timeoutMs }) {
+// Only bodies we can analyze are downloaded; a PDF or video listed in a
+// sitemap is classified from its content-type without buffering it.
+const READABLE_TYPE_RE = /html|xml|text\/|json|gzip|octet-stream/i;
+
+function isGzipBytes(buf) {
+  return buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
+}
+
+// Read a response body with a hard byte cap, racing the request deadline so a
+// server that sends headers and then stalls cannot hang the crawl.
+async function readBody(res, { maxBytes, deadline }) {
+  const read = (async () => {
+    if (res.body && typeof res.body.getReader === "function") {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let size = 0;
+      let truncated = false;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        size += value.length;
+        if (size >= maxBytes) {
+          truncated = true;
+          try {
+            await reader.cancel();
+          } catch {
+            // already closed
+          }
+          break;
+        }
+      }
+      const buf = Buffer.concat(chunks.map((c) => Buffer.from(c)));
+      return { buf: buf.subarray(0, maxBytes), truncated };
+    }
+    if (typeof res.arrayBuffer === "function") {
+      const buf = Buffer.from(await res.arrayBuffer());
+      return { buf: buf.subarray(0, maxBytes), truncated: buf.length > maxBytes };
+    }
+    const buf = Buffer.from(await res.text(), "utf8");
+    return { buf: buf.subarray(0, maxBytes), truncated: buf.length > maxBytes };
+  })();
+  return Promise.race([read, deadline]);
+}
+
+function decodeBody(buf, maxBytes) {
+  if (isGzipBytes(buf)) {
+    // A file-level .gz sitemap (HTTP Content-Encoding is already undone by fetch).
+    return zlib.gunzipSync(buf, { maxOutputLength: maxBytes }).toString("utf8");
+  }
+  return buf.toString("utf8");
+}
+
+async function fetchWithRedirects(url, { fetchImpl, userAgent, timeoutMs, maxBodyBytes = DEFAULT_MAX_BODY_BYTES }) {
   let currentUrl = url;
   const chain = [];
 
   for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let onTimeout;
+    const deadline = new Promise((_, reject) => {
+      onTimeout = () => reject(Object.assign(new Error(`timeout after ${timeoutMs}ms`), { name: "AbortError" }));
+    });
+    deadline.catch(() => {}); // handled where it is raced
+    const timer = setTimeout(() => {
+      controller.abort();
+      onTimeout();
+    }, timeoutMs);
     let res;
     try {
       res = await fetchImpl(currentUrl, {
@@ -407,11 +532,10 @@ async function fetchWithRedirects(url, { fetchImpl, userAgent, timeoutMs }) {
         body: "",
       };
     }
-    clearTimeout(timer);
-
     const status = res.status;
     const location = res.headers && typeof res.headers.get === "function" ? res.headers.get("location") : null;
     if (status >= 300 && status < 400 && location) {
+      clearTimeout(timer);
       let nextUrl;
       try {
         nextUrl = new URL(location, currentUrl).toString();
@@ -423,17 +547,41 @@ async function fetchWithRedirects(url, { fetchImpl, userAgent, timeoutMs }) {
       continue;
     }
 
-    let body = "";
-    try {
-      body = await res.text();
-    } catch {
-      body = "";
-    }
-
     const xRobots =
       res.headers && typeof res.headers.get === "function" ? res.headers.get("x-robots-tag") || "" : "";
     const contentType =
       res.headers && typeof res.headers.get === "function" ? res.headers.get("content-type") || "" : "";
+    const headers = { "x-robots-tag": xRobots, "content-type": contentType };
+
+    let body = "";
+    let truncated = false;
+    if (contentType && !READABLE_TYPE_RE.test(contentType)) {
+      // Binary resource: classify from the header, never download it.
+      if (res.body && typeof res.body.cancel === "function") res.body.cancel().catch(() => {});
+    } else {
+      try {
+        const got = await readBody(res, { maxBytes: maxBodyBytes, deadline });
+        truncated = got.truncated;
+        body = decodeBody(got.buf, maxBodyBytes);
+      } catch (err) {
+        clearTimeout(timer);
+        // A body we could not read is a failed fetch, not an empty success.
+        return {
+          ok: false,
+          status: 0,
+          finalUrl: currentUrl,
+          redirected: chain.length > 0,
+          redirectChain: chain,
+          error:
+            err && err.name === "AbortError"
+              ? `timeout after ${timeoutMs}ms (reading body)`
+              : `body read failed: ${String((err && err.message) || err)}`,
+          headers,
+          body: "",
+        };
+      }
+    }
+    clearTimeout(timer);
 
     return {
       ok: status >= 200 && status < 300,
@@ -442,17 +590,17 @@ async function fetchWithRedirects(url, { fetchImpl, userAgent, timeoutMs }) {
       redirected: chain.length > 0,
       redirectChain: chain,
       error: null,
-      headers: {
-        "x-robots-tag": xRobots,
-        "content-type": contentType,
-      },
+      truncated,
+      headers,
       body,
     };
   }
 
+  // Redirect exhaustion (usually a loop) is a failed fetch: status 0 so the
+  // broken-page and broken-link checks see it, with the chain kept for context.
   return {
     ok: false,
-    status: 310,
+    status: 0,
     finalUrl: currentUrl,
     redirected: true,
     redirectChain: chain,
@@ -466,10 +614,14 @@ async function fetchWithRedirects(url, { fetchImpl, userAgent, timeoutMs }) {
 // Sitemap discovery & recursive loading
 // ---------------------------------------------------------------------------
 
-async function discoverSitemapUrls(origin, explicitSitemap, { fetchImpl, userAgent, timeoutMs, maxPages }) {
+async function discoverSitemapUrls(
+  origin,
+  explicitSitemap,
+  { fetchImpl, userAgent, timeoutMs, maxBodyBytes, maxSitemapUrls = MAX_SITEMAP_URLS, maxSitemapFiles = MAX_SITEMAP_FILES },
+) {
   // Fetch robots.txt first (follow redirects so apex -> www resolves cleanly)
   const robotsUrl = new URL("/robots.txt", origin).toString();
-  const robotsFetch = await fetchWithRedirects(robotsUrl, { fetchImpl, userAgent, timeoutMs });
+  const robotsFetch = await fetchWithRedirects(robotsUrl, { fetchImpl, userAgent, timeoutMs, maxBodyBytes });
   const effectiveOrigin = (() => {
     try {
       return new URL(robotsFetch.finalUrl).origin;
@@ -494,12 +646,17 @@ async function discoverSitemapUrls(origin, explicitSitemap, { fetchImpl, userAge
   const seenUrls = new Set();
   const lastmodByUrl = new Map();
   const sitemapErrors = [];
+  let truncated = false;
 
   async function loadSitemap(smUrl, depth) {
-    if (depth > 2 || visitedSitemaps.has(smUrl) || discoveredUrls.length >= maxPages) return;
+    if (depth > 2 || visitedSitemaps.has(smUrl)) return;
+    if (discoveredUrls.length >= maxSitemapUrls || visitedSitemaps.size >= maxSitemapFiles) {
+      truncated = true;
+      return;
+    }
     visitedSitemaps.add(smUrl);
 
-    const res = await fetchWithRedirects(smUrl, { fetchImpl, userAgent, timeoutMs });
+    const res = await fetchWithRedirects(smUrl, { fetchImpl, userAgent, timeoutMs, maxBodyBytes });
     if (!res.ok) {
       sitemapErrors.push(`Failed to fetch sitemap ${smUrl}: HTTP ${res.status}${res.error ? ` (${res.error})` : ""}`);
       return;
@@ -507,12 +664,14 @@ async function discoverSitemapUrls(origin, explicitSitemap, { fetchImpl, userAge
     const parsed = extractSitemapXml(res.body);
     if (parsed.kind === "index") {
       for (const child of parsed.locs) {
-        if (discoveredUrls.length >= maxPages) break;
         await loadSitemap(child, depth + 1);
       }
     } else if (parsed.kind === "urlset") {
       for (const { loc, lastmod } of parsed.entries) {
-        if (discoveredUrls.length >= maxPages) break;
+        if (discoveredUrls.length >= maxSitemapUrls) {
+          truncated = true;
+          break;
+        }
         if (!seenUrls.has(loc)) {
           seenUrls.add(loc);
           discoveredUrls.push(loc);
@@ -536,6 +695,9 @@ async function discoverSitemapUrls(origin, explicitSitemap, { fetchImpl, userAge
     urls: discoveredUrls,
     lastmodByUrl,
     sitemapErrors,
+    // false when a cap cut the read short, or a sitemap file failed to load:
+    // either way some listed URLs may be missing from `urls`.
+    sitemapComplete: !truncated && sitemapErrors.length === 0,
   };
 }
 
@@ -704,14 +866,23 @@ function aggregateFindings(pages, siteMeta) {
       });
     }
   }
-  const sitemapPageKeys = new Set();
+  const sitemapPageKeys = new Set(); // crawled sitemap pages (the link graph's nodes)
   for (const p of pages) {
     if (!p.blockedByRobots && !p.isNonHtml && p.status >= 200 && p.status < 300) {
       sitemapPageKeys.add(normalizeGraphKey(p.finalUrl || p.url));
     }
   }
+  // Every URL the sitemap lists, crawled or not. "Missing from the sitemap"
+  // must be judged against this, not against the --max-pages crawl sample.
+  const listedKeys = new Set(sitemapPageKeys);
+  for (const u of siteMeta.urls || []) listedKeys.add(normalizeGraphKey(u));
+  const sitemapComplete = siteMeta.sitemapComplete !== false;
+  const sitemapTotal = Array.isArray(siteMeta.urls) ? siteMeta.urls.length : pages.length;
+  const fullCrawl = pages.length >= sitemapTotal;
+  const siteHost = siteMeta.effectiveOrigin || (pages[0] && pages[0].url);
   const notInSitemapUrls = [];
   const aliasByKey = new Map(); // link key -> canonical sitemap page it duplicates
+  const gapKeys = new Set();
   for (const probe of probeData.results) {
     const key = normalizeGraphKey(probe.url);
     statusByKey.set(key, probe.status);
@@ -727,11 +898,26 @@ function aggregateFindings(pages, siteMeta) {
     const finalKey = normalizeGraphKey(probe.finalUrl || probe.url);
     const canonicalKey = probe.canonical ? normalizeGraphKey(probe.canonical) : null;
     const isOk = probe.status >= 200 && probe.status < 300 && !probe.isNonHtml;
-    if (isOk && canonicalKey && canonicalKey !== finalKey && sitemapPageKeys.has(canonicalKey)) {
+    if (isOk && canonicalKey && canonicalKey !== finalKey && listedKeys.has(canonicalKey)) {
       // e.g. /labs/x/index.html canonicalizing to /labs/x/ (which IS in the
       // sitemap): not a sitemap gap, just a link to a duplicate URL.
       aliasByKey.set(key, { canonicalKey, canonical: probe.canonical, href: sameUrlString(probe.url) });
-    } else if (isOk && !probe.noindex && !sitemapPageKeys.has(finalKey) && !(canonicalKey && sitemapPageKeys.has(canonicalKey))) {
+    } else if (
+      isOk &&
+      sitemapComplete &&
+      !probe.noindex &&
+      // A shortlink that redirects off-site (e.g. /chat -> Discord) is not a
+      // page this site's sitemap should list.
+      (!siteHost || isSameHost(probe.finalUrl || probe.url, siteHost)) &&
+      !listedKeys.has(finalKey) &&
+      !(canonicalKey && listedKeys.has(canonicalKey)) &&
+      // ?search=&filter=... is a parameterized view of a listed page, not a
+      // page that belongs in the sitemap on its own.
+      !hasQuery(probe.finalUrl || probe.url) &&
+      // Two links that redirect to one page are one sitemap gap, not two.
+      !gapKeys.has(finalKey)
+    ) {
+      gapKeys.add(finalKey);
       notInSitemapUrls.push(probe.finalUrl || probe.url);
     }
   }
@@ -827,11 +1013,19 @@ function aggregateFindings(pages, siteMeta) {
     }
   }
 
+  // A page is only an orphan if NO page links to it. On a partial crawl the
+  // uncrawled pages may well link it, so the check would just list most of
+  // the sample (21 of 25 on gov.uk and nodejs.org). Skip it and say so.
   const orphanUrls = [];
+  const orphanCheck = fullCrawl
+    ? "ran"
+    : `skipped (partial crawl: ${pages.length} of ${sitemapTotal} sitemap URLs)`;
   const homeKey = normalizeGraphKey(`${siteMeta.effectiveOrigin}/`);
-  for (const [key, count] of inboundCount.entries()) {
-    if (key === homeKey) continue;
-    if (count === 0) orphanUrls.push(key);
+  if (fullCrawl) {
+    for (const [key, count] of inboundCount.entries()) {
+      if (key === homeKey) continue;
+      if (count === 0) orphanUrls.push(key);
+    }
   }
 
   // Critical issues (exit 1)
@@ -925,12 +1119,15 @@ function aggregateFindings(pages, siteMeta) {
     summary: {
       origin: siteMeta.effectiveOrigin,
       sitemapsChecked: siteMeta.sitemapsChecked,
+      sitemapUrls: sitemapTotal,
+      sitemapComplete,
       totalUrlsCrawled: pages.length,
       okPages: okCount,
       redirectPages: redirectSitemapUrls.length,
       brokenPages: brokenSitemapUrls.length,
       robotsBlocked: robotsConflicts.length,
       orphanPages: orphanUrls.length,
+      orphanCheck,
       schemaCoveragePct: pct(withSchema),
       canonicalCoveragePct: pct(withCanonical),
       ogImageCoveragePct: pct(withOgImage),
@@ -939,6 +1136,7 @@ function aggregateFindings(pages, siteMeta) {
       linksProbed: probeData.results.length,
       linkProbesSkipped: probeData.skipped,
       notInSitemap: notInSitemapUrls.length,
+      notInSitemapCheck: sitemapComplete ? "ran" : "skipped (sitemap only partly read)",
       criticalIssueTypes: criticalCount,
       warningIssueTypes: warningCount,
     },
@@ -974,6 +1172,10 @@ async function runSiteCrawl(targetUrl, options = {}) {
   const delayMs = options.delayMs !== undefined ? options.delayMs : DEFAULT_DELAY_MS;
   const timeoutMs = options.timeoutMs || DEFAULT_TIMEOUT_MS;
   const explicitSitemap = options.sitemap || null;
+  const maxBodyBytes = options.maxBodyBytes || DEFAULT_MAX_BODY_BYTES;
+  // robots.txt groups are matched by product token ("seo-superpower-crawler"),
+  // so a site's rules for this crawler apply, not just the "*" group.
+  const robotsAgent = robotsAgentToken(userAgent);
 
   const origin = normalizeUrl(targetUrl);
   if (!origin) {
@@ -984,7 +1186,9 @@ async function runSiteCrawl(targetUrl, options = {}) {
     fetchImpl,
     userAgent,
     timeoutMs,
-    maxPages,
+    maxBodyBytes,
+    maxSitemapUrls: options.maxSitemapUrls,
+    maxSitemapFiles: options.maxSitemapFiles,
   });
 
   if (discovery.urls.length === 0) {
@@ -1013,7 +1217,7 @@ async function runSiteCrawl(targetUrl, options = {}) {
         urlPath = "/";
       }
 
-      if (discovery.robotsFound && !isAllowed(discovery.robotsParsed.groups, "*", urlPath)) {
+      if (discovery.robotsFound && !isAllowed(discovery.robotsParsed.groups, robotsAgent, urlPath)) {
         results[idx] = {
           url,
           finalUrl: url,
@@ -1028,7 +1232,7 @@ async function runSiteCrawl(targetUrl, options = {}) {
         continue;
       }
 
-      const res = await fetchWithRedirects(url, { fetchImpl, userAgent, timeoutMs });
+      const res = await fetchWithRedirects(url, { fetchImpl, userAgent, timeoutMs, maxBodyBytes });
       const xRobotsNoindex = /\b(?:noindex|none)\b/i.test(res.headers["x-robots-tag"] || "");
       const contentType = (res.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
       const urlExtNonHtml = STATIC_EXT_RE.test(urlPath.split("?")[0]);
@@ -1037,8 +1241,10 @@ async function runSiteCrawl(targetUrl, options = {}) {
       const isNonHtml = res.ok && (headerNonHtml || (!contentType && urlExtNonHtml));
 
       let analysis = null;
-      if (res.ok && !isNonHtml && res.body) {
-        analysis = analyzePageHtml(res.body, res.finalUrl || url);
+      // An empty 200 HTML page is analyzed too: it should report a missing
+      // title and thin content, not pass as clean.
+      if (res.ok && !isNonHtml) {
+        analysis = analyzePageHtml(res.body || "", res.finalUrl || url);
       }
 
       results[idx] = {
@@ -1077,6 +1283,8 @@ async function runSiteCrawl(targetUrl, options = {}) {
     timeoutMs,
     concurrency,
     delayMs,
+    maxBodyBytes,
+    robotsAgent,
     maxLinkProbes: options.maxLinkProbes !== undefined ? options.maxLinkProbes : DEFAULT_MAX_LINK_PROBES,
   });
 
@@ -1084,7 +1292,7 @@ async function runSiteCrawl(targetUrl, options = {}) {
 }
 
 async function probeOffSitemapLinks(results, discovery, opts) {
-  const { fetchImpl, userAgent, timeoutMs, concurrency, delayMs, maxLinkProbes } = opts;
+  const { fetchImpl, userAgent, timeoutMs, concurrency, delayMs, maxLinkProbes, maxBodyBytes, robotsAgent = "*" } = opts;
   const probes = { results: [], skipped: 0, robotsSkipped: 0 };
   if (!maxLinkProbes || maxLinkProbes <= 0) return probes;
 
@@ -1110,7 +1318,7 @@ async function probeOffSitemapLinks(results, discovery, opts) {
       } catch {
         continue;
       }
-      if (discovery.robotsFound && !isAllowed(discovery.robotsParsed.groups, "*", path)) {
+      if (discovery.robotsFound && !isAllowed(discovery.robotsParsed.groups, robotsAgent, path)) {
         probes.robotsSkipped++;
         continue;
       }
@@ -1126,7 +1334,7 @@ async function probeOffSitemapLinks(results, discovery, opts) {
       const idx = cursor++;
       if (idx >= work.length) break;
       const url = work[idx];
-      const res = await fetchWithRedirects(url, { fetchImpl, userAgent, timeoutMs });
+      const res = await fetchWithRedirects(url, { fetchImpl, userAgent, timeoutMs, maxBodyBytes });
       const contentType = (res.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
       const isNonHtml = res.ok && Boolean(contentType) && !contentType.includes("html");
       let metaNoindex = false;
@@ -1169,7 +1377,10 @@ async function probeOffSitemapLinks(results, discovery, opts) {
 // Items carry volatile annotations ("(12 chars)", "(HTTP 404)"); the stable key
 // is the item with its trailing parenthetical removed, so a title that changes
 // from 72 to 66 chars is still the same finding.
-function issueItemKey(item) {
+function issueItemKey(item, issueId) {
+  // uniform_lastmod is one site-wide finding; its text carries the build
+  // timestamp, which changes every deploy and is not a new problem.
+  if (issueId === "uniform_lastmod") return "uniform_lastmod";
   return String(item).replace(/\s*\([^()]*\)\s*$/, "").trim();
 }
 
@@ -1181,7 +1392,7 @@ function diffReports(baseline, current) {
     const map = new Map();
     for (const issue of report.issues) {
       const items = new Map();
-      for (const u of issue.urls || []) items.set(issueItemKey(u), u);
+      for (const u of issue.urls || []) items.set(issueItemKey(u, issue.id), u);
       map.set(issue.id, { severity: issue.severity, message: issue.message, items });
     }
     return map;
@@ -1262,7 +1473,8 @@ function formatTerminal(report) {
   lines.push(
     `Coverage:      canonical ${s.canonicalCoveragePct}% | JSON-LD ${s.schemaCoveragePct}% | og:image ${s.ogImageCoveragePct}% | dateModified ${s.dateModifiedCoveragePct}% | lastmod ${s.lastmodCoveragePct}%`,
   );
-  lines.push(`Orphan pages:  ${s.orphanPages}`);
+  lines.push(`Sitemap URLs:  ${s.sitemapUrls}${s.sitemapComplete === false ? " (sitemap only partly read; not-in-sitemap check skipped)" : ""}`);
+  lines.push(`Orphan pages:  ${s.orphanCheck && s.orphanCheck !== "ran" ? s.orphanCheck : s.orphanPages}`);
   lines.push(
     `Link probes:   ${s.linksProbed} off-sitemap internal links checked${s.linkProbesSkipped ? ` (${s.linkProbesSkipped} more skipped; raise --max-link-probes)` : ""}, ${s.notInSitemap} indexable but not in sitemap`,
   );
@@ -1326,7 +1538,8 @@ function formatMarkdown(report) {
   lines.push(`| OG image coverage | ${s.ogImageCoveragePct}% |`);
   lines.push(`| dateModified coverage | ${s.dateModifiedCoveragePct}% |`);
   lines.push(`| Sitemap lastmod coverage | ${s.lastmodCoveragePct}% |`);
-  lines.push(`| Orphan sitemap pages | ${s.orphanPages} |`);
+  lines.push(`| Sitemap URLs | ${s.sitemapUrls}${s.sitemapComplete === false ? " (partly read; not-in-sitemap check skipped)" : ""} |`);
+  lines.push(`| Orphan sitemap pages | ${s.orphanCheck && s.orphanCheck !== "ran" ? s.orphanCheck : s.orphanPages} |`);
   lines.push(`| Off-sitemap links probed | ${s.linksProbed}${s.linkProbesSkipped ? ` (+${s.linkProbesSkipped} skipped)` : ""} |`);
   lines.push(`| Indexable pages missing from sitemap | ${s.notInSitemap} |`);
   lines.push("");

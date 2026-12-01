@@ -409,6 +409,8 @@ node scripts/site-crawl.js https://example.com --baseline crawl-before.json --fa
 
 After the sitemap pass it **probes internal links that point outside the sitemap** (up to `--max-link-probes`, default 100, robots.txt honored, each URL requested exactly as linked). That catches broken links to pages the sitemap never listed, links that go through a redirect (`internal_link_redirect`), links to a duplicate URL such as `index.html` whose canonical is a sitemap page (`internal_link_non_canonical`), and real indexable pages the sitemap forgot (`not_in_sitemap`). Links through a redirect or alias still credit the final page, so they do not produce false orphans.
 
+`--max-pages` limits how many pages are fetched, not how much of the sitemap is read: the full sitemap (up to 50,000 URLs) is always loaded, so "missing from the sitemap" is judged against the whole list. Orphan detection needs the whole link graph, so it runs only when every sitemap URL was crawled; on a sample the report says `skipped (partial crawl: N of M sitemap URLs)` rather than guessing.
+
 It also audits sitemap `<lastmod>`: missing, not W3C Datetime, in the future, older than the page's own JSON-LD `dateModified` (`stale_lastmod`), or one value shared by ~every entry (`uniform_lastmod`, a build timestamp Google learns to ignore).
 
 `--baseline` matches findings by URL rather than by annotation, so a title that shrinks from 72 to 66 characters is still the same finding, not a fix plus a regression.

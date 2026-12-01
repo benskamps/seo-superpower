@@ -127,7 +127,9 @@ function checkRequiredAndRecommended(entity, canonicalType, currentPath, errors,
   }
 
   if (canonicalType === "Article" || canonicalType === "BlogPosting" || canonicalType === "NewsArticle") {
-    req("headline");
+    // Google's Article docs list no required properties (headline is
+    // recommended), so a missing headline must not be a critical error.
+    rec("headline");
     rec("author");
     rec("datePublished");
     rec("dateModified");

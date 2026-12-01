@@ -61,8 +61,11 @@ class TestSchemaQuick(unittest.TestCase):
             "description": "Missing headline",
         }
         res_article = sq.validate_json_ld(json.dumps(payload_article))
-        self.assertFalse(res_article["valid"])
-        self.assertTrue(any("headline" in err for err in res_article["errors"]))
+        # Google's Article docs list no required properties; headline is only
+        # recommended, so its absence is a warning, not an error.
+        self.assertTrue(res_article["valid"])
+        self.assertFalse(any("headline" in err for err in res_article["errors"]))
+        self.assertTrue(any("headline" in w for w in res_article["warnings"]))
 
         # FAQPage without mainEntity
         payload_faq = {
@@ -217,7 +220,7 @@ class TestSchemaQuick(unittest.TestCase):
         # Errors (missing required field) -> exit 2
         err_json = json.dumps({
             "@context": "https://schema.org",
-            "@type": "Article",
+            "@type": "FAQPage",  # missing required mainEntity
         })
         proc2 = subprocess.run([sys.executable, script_path, "--json", err_json], capture_output=True, text=True)
         self.assertEqual(proc2.returncode, 2)

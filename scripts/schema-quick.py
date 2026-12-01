@@ -160,7 +160,9 @@ def check_required_and_recommended(
         return True
 
     if canonical_type in ("Article", "BlogPosting", "NewsArticle"):
-        req("headline")
+        # Google's Article docs list no required properties (headline is
+        # recommended), so a missing headline must not be a critical error.
+        rec("headline")
         rec("author")
         rec("datePublished")
         rec("dateModified")

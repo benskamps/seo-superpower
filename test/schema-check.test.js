@@ -67,8 +67,11 @@ test("schema-check: flags missing required fields for Article and FAQPage", () =
       description: "No headline here",
     }),
   );
-  assert.equal(res1.valid, false);
-  assert.ok(res1.errors.some((err) => err.includes("headline")));
+  // Google's Article docs list no required properties; headline is recommended,
+  // so a missing headline is a warning (gov.uk's NewsArticle uses "name").
+  assert.equal(res1.valid, true);
+  assert.ok(!res1.errors.some((err) => err.includes("headline")));
+  assert.ok(res1.warnings.some((w) => w.includes("headline")));
 
   // FAQPage missing mainEntity
   const res2 = validateJsonLd(
@@ -249,7 +252,7 @@ test("schema-check: CLI exits 1 for warnings (missing recommended fields)", () =
 test("schema-check: CLI exits 2 for errors (invalid syntax or missing required)", () => {
   const errJson = JSON.stringify({
     "@context": "https://schema.org",
-    "@type": "Article",
+    "@type": "FAQPage", // missing required mainEntity
   });
   let exitCode = 0;
   try {

@@ -22,6 +22,17 @@ small additions ship as patch releases (`0.3.x`); new skills ship as minor relea
 
 ### Fixed
 
+- **site-crawl hardening: false alarms on unfamiliar sites** — found by crawling astro.build, www.gov.uk, nodejs.org, developer.mozilla.org and docs.github.com (25 pages each) and by a Codex review; each fix has a test that was seen red first.
+  - The whole sitemap is now read (bounded at 50,000 URLs / 50 files), not just the first `--max-pages` URLs. Before, any linked page listed past the crawl budget was reported `not_in_sitemap` (30 of 30 probes on gov.uk and MDN). When the read is cut short, `not_in_sitemap` is skipped and the report says so.
+  - `orphan_page` only runs on a full crawl. On a partial crawl the uncrawled pages may link the page, so it was flagging most of the sample (21 of 25 on gov.uk and nodejs.org); the report now shows `skipped (partial crawl: N of M sitemap URLs)`.
+  - `not_in_sitemap` ignores links that redirect off-site (astro.build `/chat/` to Discord) and query-string views (`?search=&categories[]=…`), and lists a page once when two links redirect to it.
+  - Article/BlogPosting/NewsArticle `headline` is recommended, not required ([Google's Article docs](https://developers.google.com/search/docs/appearance/structured-data/article) list no required properties). gov.uk's NewsArticles use `name` and were raising 21 critical `schema_error`s. Same change in `schema-quick.py`.
+  - A body that stalls after the headers now times out (the deadline used to be cleared before the body was read, so it could hang forever); bodies are streamed with a 52 MB cap, and binary sitemap entries (PDF, images) are classified from `content-type` without being downloaded.
+  - A redirect loop and a failed body read now count as broken (status 0) instead of passing; an empty 200 HTML page is analyzed (missing title) instead of reading as clean.
+  - Commented-out markup is ignored (a commented `<meta name="robots" content="noindex">` raised a critical noindex conflict); relative links resolve against `<base href>`.
+  - robots.txt is matched for the crawler's own token (`seo-superpower-crawler`), not only `*`.
+  - File-level gzipped sitemaps (`.xml.gz` served as `application/gzip`) and namespace-prefixed sitemaps (`<sm:urlset>`) parse; impossible lastmod dates like `2026-02-31` are `invalid_lastmod` instead of silently rolling to March 3.
+  - `--baseline`: a new build timestamp no longer shows `uniform_lastmod` as one fixed plus one new finding.
 - **schema validators: removed retired `WebSite.potentialAction` warning** (`scripts/schema-check.js`, `scripts/schema-quick.py`) — Google retired the Sitelinks Searchbox rich result on 2024-11-21; `WebSite` with `name` and `url` now validates cleanly without a false-alarm warning.
 
 ## [0.5.1] — 2026-09-04

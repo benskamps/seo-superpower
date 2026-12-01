@@ -312,12 +312,12 @@ test("runSiteCrawl: detects noindex conflicts (meta and X-Robots-Tag), client sh
 
 test("analyzePageHtml: flags invalid JSON-LD schema errors", () => {
   const html = makePageHtml({
-    schema: { "@context": "https://schema.org", "@type": "Article" }, // missing headline
+    schema: { "@context": "https://schema.org", "@type": "FAQPage" }, // missing required mainEntity
   });
   const res = analyzePageHtml(html, "https://example.com/post");
   assert.equal(res.schema.present, true);
   assert.equal(res.schema.valid, false);
-  assert.ok(res.schema.errors.some((e) => e.includes("headline")));
+  assert.ok(res.schema.errors.some((e) => e.includes("mainEntity")));
 });
 
 test("runSiteCrawl: classifies non-HTML sitemap entries as non_html_in_sitemap without bogus HTML errors", async () => {
@@ -769,4 +769,275 @@ test("CLI: --fail-on validation and --baseline errors exit 2", () => {
   assert.equal(run(["https://example.com", "--fail-on", "regression"]), 2);
   assert.equal(run(["https://example.com", "--baseline", path.join(__dirname, "does-not-exist.json")]), 2);
   assert.equal(run(["https://example.com", "--max-link-probes", "-1"]), 2);
+});
+
+// ---------------------------------------------------------------------------
+// Hardening (2026-12-01): false alarms found by crawling unfamiliar sites
+// (astro.build, www.gov.uk, nodejs.org, developer.mozilla.org).
+// ---------------------------------------------------------------------------
+
+function bigSitemapRoutes() {
+  // A 6-URL sitemap crawled with --max-pages 2. /p5 is linked from the
+  // crawled pages but sits past the page budget in the sitemap.
+  const urls = ["/", "/p1", "/p2", "/p3", "/p4", "/p5"];
+  const routes = {
+    "https://example.com/robots.txt": makeResponse(200, "User-agent: *\nAllow: /\n"),
+    "https://example.com/sitemap.xml": makeResponse(
+      200,
+      `<urlset>${urls.map((u) => `<url><loc>https://example.com${u}</loc><lastmod>2026-11-01</lastmod></url>`).join("")}</urlset>`,
+    ),
+  };
+  for (const u of urls) {
+    routes[`https://example.com${u}`] = makeResponse(
+      200,
+      makePageHtml({
+        title: `Page ${u} — Example Technical Site Title`,
+        description: `A unique, helpful meta description for page ${u} that is long enough to pass the length check.`,
+        canonical: `https://example.com${u}`,
+        links: ["/p5", "/chat"],
+      }),
+      { "content-type": "text/html" },
+    );
+  }
+  // An internal shortlink that redirects off-site (astro.build/chat/ -> Discord).
+  routes["https://example.com/chat"] = makeResponse(302, "", { location: "https://chat.example.net/invite" });
+  routes["https://chat.example.net/invite"] = makeResponse(
+    200,
+    makePageHtml({ canonical: "https://chat.example.net/invite" }),
+    { "content-type": "text/html" },
+  );
+  return routes;
+}
+
+async function crawlBigSitemap(options = {}) {
+  const routes = bigSitemapRoutes();
+  return runSiteCrawl("https://example.com", {
+    delayMs: 0,
+    now: Date.parse("2026-11-22T00:00:00Z"),
+    fetchImpl: async (url) => routes[url] || makeResponse(404),
+    ...options,
+  });
+}
+
+test("runSiteCrawl: a page listed past --max-pages in the sitemap is not 'not_in_sitemap'", async () => {
+  const report = await crawlBigSitemap({ maxPages: 2 });
+  const byId = new Map(report.issues.map((i) => [i.id, i]));
+  const gaps = byId.has("not_in_sitemap") ? byId.get("not_in_sitemap").urls : [];
+  assert.ok(!gaps.includes("https://example.com/p5"), `p5 is in the sitemap, got ${JSON.stringify(gaps)}`);
+  assert.equal(report.summary.sitemapUrls, 6, "the whole sitemap is read even when the crawl is capped");
+  assert.equal(report.summary.totalUrlsCrawled, 2);
+});
+
+test("runSiteCrawl: orphan detection is skipped on a partial crawl and reported as skipped", async () => {
+  const report = await crawlBigSitemap({ maxPages: 2 });
+  const ids = new Set(report.issues.map((i) => i.id));
+  // /p1 has no inbound link from "/", but the 4 uncrawled pages might link it.
+  assert.ok(!ids.has("orphan_page"), "cannot call a page orphaned from a partial link graph");
+  assert.equal(report.summary.orphanCheck, "skipped (partial crawl: 2 of 6 sitemap URLs)");
+  assert.match(formatTerminal(report), /partial crawl: 2 of 6/);
+  assert.match(formatMarkdown(report), /partial crawl: 2 of 6/);
+});
+
+test("runSiteCrawl: an internal link that redirects off-site is not a sitemap gap", async () => {
+  const report = await crawlBigSitemap();
+  const byId = new Map(report.issues.map((i) => [i.id, i]));
+  const gaps = byId.has("not_in_sitemap") ? byId.get("not_in_sitemap").urls : [];
+  assert.ok(!gaps.some((u) => u.includes("chat.example.net")), `off-site URL reported: ${JSON.stringify(gaps)}`);
+  // Full crawl: orphan detection runs.
+  assert.equal(report.summary.orphanCheck, "ran");
+});
+
+// ---------------------------------------------------------------------------
+// Hardening (2026-12-01): defects from the Codex outside review.
+// ---------------------------------------------------------------------------
+
+const zlib = require("node:zlib");
+
+function oneSitemapRoutes(pageRoutes, sitemapUrls = ["https://example.com/"]) {
+  return {
+    "https://example.com/robots.txt": makeResponse(200, "User-agent: *\nAllow: /\n"),
+    "https://example.com/sitemap.xml": makeResponse(
+      200,
+      `<urlset>${sitemapUrls.map((u) => `<url><loc>${u}</loc><lastmod>2026-11-01</lastmod></url>`).join("")}</urlset>`,
+    ),
+    ...pageRoutes,
+  };
+}
+
+async function crawlRoutes(routes, options = {}) {
+  return runSiteCrawl("https://example.com", {
+    delayMs: 0,
+    maxLinkProbes: 0,
+    now: Date.parse("2026-11-22T00:00:00Z"),
+    fetchImpl: async (url) => routes[url] || makeResponse(404),
+    ...options,
+  });
+}
+
+test("hardening: a body that stalls after the headers times out instead of hanging", async () => {
+  const stalled = makeResponse(200, "", { "content-type": "text/html" });
+  stalled.text = () => new Promise(() => {}); // headers arrive, body never does
+  const report = await crawlRoutes(oneSitemapRoutes({ "https://example.com/": stalled }), { timeoutMs: 50 });
+  assert.equal(report.pages[0].status, 0);
+  assert.ok(report.issues.some((i) => i.id === "sitemap_broken_url"));
+});
+
+test("hardening: an endless streamed body is cut off at the byte cap", async () => {
+  let pulled = 0;
+  const chunk = new TextEncoder().encode(`<p>${"word ".repeat(2000)}</p>`);
+  const endless = makeResponse(200, "", { "content-type": "text/html" });
+  endless.body = new ReadableStream({
+    pull(controller) {
+      pulled += chunk.length;
+      controller.enqueue(chunk);
+    },
+  });
+  endless.text = async () => {
+    throw new Error("text() must not be used when a stream is available");
+  };
+  const report = await crawlRoutes(oneSitemapRoutes({ "https://example.com/": endless }), { maxBodyBytes: 100000 });
+  assert.equal(report.pages[0].status, 200);
+  assert.ok(pulled < 200000, `read ${pulled} bytes past a 100000-byte cap`);
+});
+
+test("hardening: binary sitemap entries are not downloaded into memory", async () => {
+  let read = false;
+  const pdf = makeResponse(200, "", { "content-type": "application/pdf" });
+  pdf.text = async () => {
+    read = true;
+    return "%PDF";
+  };
+  const routes = oneSitemapRoutes(
+    {
+      "https://example.com/": makeResponse(200, makePageHtml(), { "content-type": "text/html" }),
+      "https://example.com/report.pdf": pdf,
+    },
+    ["https://example.com/", "https://example.com/report.pdf"],
+  );
+  const report = await crawlRoutes(routes);
+  assert.equal(read, false, "a PDF body was read");
+  assert.ok(report.issues.some((i) => i.id === "non_html_in_sitemap"));
+});
+
+test("hardening: a redirect loop is a broken URL, not a passing redirect", async () => {
+  const routes = oneSitemapRoutes({
+    "https://example.com/": makeResponse(301, "", { location: "https://example.com/" }),
+  });
+  const report = await crawlRoutes(routes);
+  assert.ok(report.issues.some((i) => i.id === "sitemap_broken_url"), JSON.stringify(report.issues.map((i) => i.id)));
+  assert.equal(exitCodeFor(report, "critical"), 1);
+});
+
+test("hardening: an empty 200 HTML page is analyzed (missing title), not silently clean", async () => {
+  const routes = oneSitemapRoutes({
+    "https://example.com/": makeResponse(200, "", { "content-type": "text/html" }),
+  });
+  const report = await crawlRoutes(routes);
+  assert.ok(report.issues.some((i) => i.id === "missing_title"));
+});
+
+test("hardening: a failed body read is an error, not an empty success", async () => {
+  const broken = makeResponse(200, "", { "content-type": "text/html" });
+  broken.text = async () => {
+    throw new Error("socket hang up");
+  };
+  const report = await crawlRoutes(oneSitemapRoutes({ "https://example.com/": broken }));
+  assert.equal(report.pages[0].status, 0);
+  assert.ok(report.issues.some((i) => i.id === "sitemap_broken_url"));
+});
+
+test("hardening: commented-out markup does not count (no false noindex conflict)", () => {
+  const html = makePageHtml({
+    bodyExtra: '<!-- <meta name="robots" content="noindex"> <a href="/ghost">old</a> -->',
+  }).replace("</head>", '<!-- <meta name="robots" content="noindex"> --></head>');
+  const res = analyzePageHtml(html, "https://example.com/");
+  assert.equal(res.metaNoindex, false);
+  assert.ok(!res.internalLinks.includes("https://example.com/ghost"));
+});
+
+test("hardening: robots.txt rules for the crawler's own user-agent are honored", async () => {
+  const routes = oneSitemapRoutes(
+    {
+      "https://example.com/robots.txt": makeResponse(
+        200,
+        "User-agent: *\nAllow: /\n\nUser-agent: seo-superpower-crawler\nDisallow: /private\n",
+      ),
+      "https://example.com/": makeResponse(200, makePageHtml(), { "content-type": "text/html" }),
+      "https://example.com/private": makeResponse(200, makePageHtml({ canonical: "https://example.com/private" })),
+    },
+    ["https://example.com/", "https://example.com/private"],
+  );
+  const report = await crawlRoutes(routes);
+  assert.ok(report.issues.some((i) => i.id === "sitemap_robots_conflict"));
+});
+
+test("hardening: a gzip-compressed sitemap file is decompressed", async () => {
+  const xml = "<urlset><url><loc>https://example.com/</loc><lastmod>2026-11-01</lastmod></url></urlset>";
+  const gz = makeResponse(200, "", { "content-type": "application/gzip" });
+  const bytes = zlib.gzipSync(Buffer.from(xml));
+  gz.arrayBuffer = async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length);
+  gz.text = async () => bytes.toString("latin1");
+  const routes = {
+    "https://example.com/robots.txt": makeResponse(200, "User-agent: *\nAllow: /\nSitemap: https://example.com/sitemap.xml.gz\n"),
+    "https://example.com/sitemap.xml.gz": gz,
+    "https://example.com/": makeResponse(200, makePageHtml(), { "content-type": "text/html" }),
+  };
+  const report = await crawlRoutes(routes);
+  assert.equal(report.summary.totalUrlsCrawled, 1);
+});
+
+test("hardening: namespace-prefixed sitemaps parse", () => {
+  const xml =
+    '<sm:urlset xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9"><sm:url><sm:loc>https://example.com/a</sm:loc><sm:lastmod>2026-11-01</sm:lastmod></sm:url></sm:urlset>';
+  const parsed = extractSitemapXml(xml);
+  assert.equal(parsed.kind, "urlset");
+  assert.deepEqual(parsed.entries, [{ loc: "https://example.com/a", lastmod: "2026-11-01" }]);
+  const idx = extractSitemapXml(
+    '<sm:sitemapindex xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9"><sm:sitemap><sm:loc>https://example.com/s1.xml</sm:loc></sm:sitemap></sm:sitemapindex>',
+  );
+  assert.equal(idx.kind, "index");
+  assert.deepEqual(idx.locs, ["https://example.com/s1.xml"]);
+});
+
+test("hardening: relative links resolve against <base href>", () => {
+  const html = makePageHtml({ links: ["start"] }).replace("<head>", '<head><base href="/docs/">');
+  const res = analyzePageHtml(html, "https://example.com/guide/intro");
+  assert.ok(res.internalLinks.includes("https://example.com/docs/start"), JSON.stringify(res.internalLinks));
+});
+
+test("hardening: impossible calendar dates are invalid lastmod", () => {
+  assert.equal(parseLastmod("2026-02-31"), null);
+  assert.equal(parseLastmod("2026-13-01"), null);
+  assert.equal(parseLastmod("2026-02-30T10:00:00Z"), null);
+  assert.ok(parseLastmod("2024-02-29") !== null, "a real leap day stays valid");
+});
+
+test("hardening: not_in_sitemap lists each page once and skips query-string views", async () => {
+  // nodejs.org: /blog/x and /en/blog/x both land on /en/blog/x (listed twice).
+  // astro.build: /integrations/?search=&categories[]=adapters is a filtered view.
+  const page = (canonical) =>
+    makeResponse(200, makePageHtml({ canonical }), { "content-type": "text/html" });
+  const routes = oneSitemapRoutes({
+    "https://example.com/": makeResponse(
+      200,
+      makePageHtml({ links: ["/blog/x", "/en/blog/x", "/list?search=&cat=adapters"] }),
+      { "content-type": "text/html" },
+    ),
+    "https://example.com/blog/x": makeResponse(307, "", { location: "/en/blog/x" }),
+    "https://example.com/en/blog/x": page("https://example.com/en/blog/x"),
+    "https://example.com/list?search=&cat=adapters": page("https://example.com/list?search=&cat=adapters"),
+  });
+  const report = await crawlRoutes(routes, { maxLinkProbes: 10 });
+  const gaps = report.issues.find((i) => i.id === "not_in_sitemap");
+  assert.deepEqual(gaps && gaps.urls, ["https://example.com/en/blog/x"]);
+});
+
+test("hardening: a new build timestamp is not a uniform_lastmod regression", () => {
+  const mk = (ts) => ({
+    summary: {},
+    issues: [{ severity: "warning", id: "uniform_lastmod", urls: [`24 of 24 pages share lastmod=${ts}`] }],
+  });
+  const d = diffReports(mk("2026-11-01T00:00:00Z"), mk("2026-11-30T23:47:42.796Z"));
+  assert.equal(d.introduced.length, 0, JSON.stringify(d));
+  assert.equal(d.resolved.length, 0, JSON.stringify(d));
 });
