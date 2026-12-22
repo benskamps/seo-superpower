@@ -2,5 +2,5 @@
   "name": "astro-minimal-fixture",
   "private": true,
   "type": "module",
-  "dependencies": { "astro": "^5.2.0" }
+  "dependencies": { "astro": "^7.5.2" }
 }
