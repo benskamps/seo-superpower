@@ -22,6 +22,7 @@ small additions ship as patch releases (`0.3.x`); new skills ship as minor relea
 
 ### Fixed
 
+- **site-crawl only requests the site it was given** — page URLs, child sitemaps, `robots.txt` `Sitemap:` lines and robots/sitemap redirects on another host or port used to be fetched, so a sitemap could point the crawler at an internal address. They are now reported (`sitemap_offsite_url`, `sitemap_fetch_error`) and never requested. A sitemap on another host still works when named with `--sitemap`.
 - **site-crawl hardening: false alarms on unfamiliar sites** — found by crawling astro.build, www.gov.uk, nodejs.org, developer.mozilla.org and docs.github.com (25 pages each) and by a Codex review; each fix has a test that was seen red first.
   - The whole sitemap is now read (bounded at 50,000 URLs / 50 files), not just the first `--max-pages` URLs. Before, any linked page listed past the crawl budget was reported `not_in_sitemap` (30 of 30 probes on gov.uk and MDN). When the read is cut short, `not_in_sitemap` is skipped and the report says so.
   - `orphan_page` only runs on a full crawl. On a partial crawl the uncrawled pages may link the page, so it was flagging most of the sample (21 of 25 on gov.uk and nodejs.org); the report now shows `skipped (partial crawl: N of M sitemap URLs)`.

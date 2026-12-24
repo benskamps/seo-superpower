@@ -411,6 +411,8 @@ After the sitemap pass it **probes internal links that point outside the sitemap
 
 `--max-pages` limits how many pages are fetched, not how much of the sitemap is read: the full sitemap (up to 50,000 URLs) is always loaded, so "missing from the sitemap" is judged against the whole list. Orphan detection needs the whole link graph, so it runs only when every sitemap URL was crawled; on a sample the report says `skipped (partial crawl: N of M sitemap URLs)` rather than guessing.
 
+It only requests the site you give it (apex and `www` count as one). A page URL, child sitemap, `robots.txt` `Sitemap:` line or redirect that points at another host or port is reported and not fetched. If your sitemap lives on another host, name it with `--sitemap`.
+
 It also audits sitemap `<lastmod>`: missing, not W3C Datetime, in the future, older than the page's own JSON-LD `dateModified` (`stale_lastmod`), or one value shared by ~every entry (`uniform_lastmod`, a build timestamp Google learns to ignore).
 
 `--baseline` matches findings by URL rather than by annotation, so a title that shrinks from 72 to 66 characters is still the same finding, not a fix plus a regression.

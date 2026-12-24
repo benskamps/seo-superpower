@@ -159,6 +159,19 @@ function sameSite(urlA, urlB) {
   return Boolean(a) && a === bareHostOf(urlB);
 }
 
+// The one answer to "may the crawler request this address?": same site (apex and
+// www are one), http or https, same port. Another scheme or port is another
+// service, even on the same hostname; http <-> https on default ports is not.
+function isOnSite(rawUrl, siteOrigin) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    return u.port === new URL(siteOrigin).port && sameSite(rawUrl, siteOrigin);
+  } catch {
+    return false;
+  }
+}
+
 // Graph key with the www/apex difference removed, for sitemap membership.
 function siteKey(rawUrl) {
   const key = normalizeGraphKey(rawUrl);
@@ -544,8 +557,8 @@ function decodeBody(buf, maxBytes) {
 }
 
 // allowHop(nextUrl) -> "ok" | "robots" | "offsite" is asked before following
-// each redirect. Without it every hop is followed (robots.txt and sitemap
-// discovery, where apex -> www must resolve).
+// each redirect. Every caller passes one: what a site publishes must not be
+// able to send the crawler to another host.
 async function fetchWithRedirects(
   url,
   {
@@ -707,7 +720,17 @@ async function discoverSitemapUrls(
 ) {
   // Fetch robots.txt first (follow redirects so apex -> www resolves cleanly)
   const robotsUrl = new URL("/robots.txt", origin).toString();
-  const robotsFetch = await fetchWithRedirects(robotsUrl, { fetchImpl, userAgent, timeoutMs, maxBodyBytes });
+  const robotsFetch = await fetchWithRedirects(robotsUrl, {
+    fetchImpl,
+    userAgent,
+    timeoutMs,
+    maxBodyBytes,
+    allowHop: (next) => (isOnSite(next, origin) ? "ok" : "offsite"),
+  });
+  if (robotsFetch.offsite) {
+    // Going on would mean crawling another site, or this one without its rules.
+    throw new Error(`${robotsUrl} redirects to another site (${robotsFetch.finalUrl}). Crawl that address instead if you meant it.`);
+  }
   const effectiveOrigin = (() => {
     try {
       return new URL(robotsFetch.finalUrl).origin;
@@ -732,7 +755,14 @@ async function discoverSitemapUrls(
   const seenUrls = new Set();
   const lastmodByUrl = new Map();
   const sitemapErrors = [];
+  const offsiteUrls = [];
   let truncated = false;
+
+  // A sitemap file may be fetched from the crawled site, or from the host the
+  // person named with --sitemap. A host that only robots.txt or a sitemap names
+  // is never requested.
+  const mayFetchSitemap = (u) =>
+    isOnSite(u, effectiveOrigin) || Boolean(explicitSitemap && isOnSite(u, explicitSitemap));
 
   async function loadSitemap(smUrl, depth) {
     if (visitedSitemaps.has(smUrl)) return;
@@ -742,15 +772,24 @@ async function discoverSitemapUrls(
       truncated = true;
       return;
     }
+    if (!mayFetchSitemap(smUrl)) {
+      sitemapErrors.push(`Sitemap ${smUrl} is on another host and was not fetched. Pass it with --sitemap to read it.`);
+      return;
+    }
     visitedSitemaps.add(smUrl);
 
     const res = await fetchWithRedirects(smUrl, {
+      allowHop: (next) => (mayFetchSitemap(next) ? "ok" : "offsite"),
       fetchImpl,
       userAgent,
       timeoutMs,
       maxBodyBytes,
       readTypeRe: SITEMAP_TYPE_RE,
     });
+    if (res.offsite) {
+      sitemapErrors.push(`Sitemap ${smUrl} redirects to another host (${res.finalUrl}) and was not followed.`);
+      return;
+    }
     if (!res.ok) {
       sitemapErrors.push(`Failed to fetch sitemap ${smUrl}: HTTP ${res.status}${res.error ? `, ${res.error}` : ""}`);
       return;
@@ -769,6 +808,10 @@ async function discoverSitemapUrls(
         }
         if (!seenUrls.has(loc)) {
           seenUrls.add(loc);
+          if (!isOnSite(loc, effectiveOrigin)) {
+            if (offsiteUrls.length < maxSitemapUrls) offsiteUrls.push(loc);
+            continue;
+          }
           discoveredUrls.push(loc);
           lastmodByUrl.set(loc, lastmod);
         }
@@ -790,6 +833,7 @@ async function discoverSitemapUrls(
     urls: discoveredUrls,
     lastmodByUrl,
     sitemapErrors,
+    offsiteUrls, // listed in a sitemap but on another host: reported, never fetched
     // false when a cap cut the read short, or a sitemap file failed to load:
     // either way some listed URLs may be missing from `urls`.
     sitemapComplete: !truncated && sitemapErrors.length === 0,
@@ -1250,6 +1294,8 @@ function aggregateFindings(pages, siteMeta) {
   // Warnings (non-fatal, high leverage)
   if (redirectSitemapUrls.length)
     addIssue("warning", "sitemap_redirect", "Sitemap lists redirecting URLs (should list final canonical 200 URLs)", redirectSitemapUrls);
+  if (siteMeta.offsiteUrls && siteMeta.offsiteUrls.length)
+    addIssue("warning", "sitemap_offsite_url", "Sitemap lists URLs on another host (not fetched)", siteMeta.offsiteUrls);
   if (nonHtmlSitemapUrls.length)
     addIssue("warning", "non_html_in_sitemap", "Sitemap lists non-HTML resources (e.g. .txt, .xml feeds) — sitemaps should contain canonical HTML pages", nonHtmlSitemapUrls);
   if (missingCanonicalUrls.length)
@@ -1395,28 +1441,17 @@ async function runSiteCrawl(targetUrl, options = {}) {
   if (discovery.urls.length === 0) {
     const detail = discovery.sitemapErrors.length
       ? discovery.sitemapErrors.join("; ")
-      : "No URLs found in sitemap.xml";
+      : discovery.offsiteUrls.length
+        ? `Every URL in the sitemap is on another host (e.g. ${discovery.offsiteUrls[0]}); none were fetched`
+        : "No URLs found in sitemap.xml";
     throw new Error(detail);
   }
 
   // Every redirect hop is re-checked: stay on this site (apex and www count as
   // one site) and never step into a path robots.txt disallows.
-  const bareHost = (h) => String(h || "").toLowerCase().replace(/^www\./, "");
-  const siteUrl = new URL(discovery.effectiveOrigin);
-  const siteHost = bareHost(siteUrl.hostname);
-  const sitePort = siteUrl.port; // "" for the default port of http/https
   const allowHop = (nextUrl) => {
-    let u;
-    try {
-      u = new URL(nextUrl);
-    } catch {
-      return "offsite";
-    }
-    // Another scheme (ftp:, ws:) or another port is another service, even on
-    // the same hostname. http <-> https on default ports stays on-site.
-    if (u.protocol !== "http:" && u.protocol !== "https:") return "offsite";
-    if (u.port !== sitePort) return "offsite";
-    if (bareHost(u.hostname) !== siteHost) return "offsite";
+    if (!isOnSite(nextUrl, discovery.effectiveOrigin)) return "offsite";
+    const u = new URL(nextUrl);
     if (discovery.robotsFound && !isAllowed(discovery.robotsParsed.groups, robotsAgent, u.pathname + u.search)) {
       return "robots";
     }
@@ -1556,6 +1591,7 @@ async function probeOffSitemapLinks(results, discovery, opts) {
         const exact = sameUrlString(href);
         if (known.has(exact) || queued.has(exact)) continue;
         queued.add(exact);
+        if (!isOnSite(href, discovery.effectiveOrigin)) continue; // e.g. another port on this hostname
         let path = "/";
         try {
           const u = new URL(href);

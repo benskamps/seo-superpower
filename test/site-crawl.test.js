@@ -1462,3 +1462,90 @@ test("hardening: a new build timestamp is not a uniform_lastmod regression", () 
   assert.equal(d.introduced.length, 0, JSON.stringify(d));
   assert.equal(d.resolved.length, 0, JSON.stringify(d));
 });
+
+// ---------------------------------------------------------------------------
+// The crawler only ever requests the site it was given.
+// ---------------------------------------------------------------------------
+
+const INTERNAL = "http://169.254.169.254/latest/meta-data/";
+
+async function crawlRecording(routes, options = {}) {
+  const fetched = [];
+  const run = runSiteCrawl("https://example.com", {
+    delayMs: 0,
+    maxLinkProbes: 10,
+    ...options,
+    fetchImpl: async (url) => {
+      fetched.push(url);
+      return routes[url] || makeResponse(404);
+    },
+  });
+  const [out] = await Promise.allSettled([run]);
+  const elsewhere = fetched.filter((u) => !/^https:\/\/(www\.)?example\.com\//.test(u));
+  return { report: out.value, error: out.reason, fetched, elsewhere };
+}
+
+const urlsetOf = (...locs) => makeResponse(200, `<urlset>${locs.map((u) => `<url><loc>${u}</loc></url>`).join("")}</urlset>`);
+const indexOf = (...locs) =>
+  makeResponse(200, `<sitemapindex>${locs.map((u) => `<sitemap><loc>${u}</loc></sitemap>`).join("")}</sitemapindex>`);
+
+test("same site only: a page URL on another host is reported, never fetched", async () => {
+  const { report, elsewhere } = await crawlRecording(
+    oneSitemapRoutes({ "https://example.com/": html() }, ["https://example.com/", INTERNAL, "https://example.com:8443/admin"]),
+  );
+  assert.deepEqual(elsewhere, []);
+  const issue = report.issues.find((i) => i.id === "sitemap_offsite_url");
+  assert.deepEqual(issue.urls, [INTERNAL, "https://example.com:8443/admin"]);
+  assert.ok(!report.issues.some((i) => i.id === "sitemap_broken_url"), "not fetched is not broken");
+});
+
+test("same site only: a child sitemap on another host is not fetched", async () => {
+  const { report, elsewhere } = await crawlRecording({
+    ...oneSitemapRoutes({ "https://example.com/": html() }),
+    "https://example.com/sitemap.xml": indexOf("https://example.com/pages.xml", INTERNAL),
+    "https://example.com/pages.xml": urlsetOf("https://example.com/"),
+  });
+  assert.deepEqual(elsewhere, []);
+  assert.equal(report.summary.sitemapComplete, false);
+  assert.ok(report.issues.some((i) => i.id === "sitemap_fetch_error" && i.urls.some((t) => t.includes(INTERNAL))));
+});
+
+test("same site only: a robots.txt Sitemap line on another host is not fetched", async () => {
+  const { error, elsewhere } = await crawlRecording({
+    "https://example.com/robots.txt": makeResponse(200, `User-agent: *\nAllow: /\nSitemap: ${INTERNAL}\n`),
+  });
+  assert.deepEqual(elsewhere, []);
+  assert.match(error.message, /another host/);
+});
+
+test("same site only: robots.txt and sitemap redirects to another host are not followed", async () => {
+  const away = makeResponse(302, "", { location: INTERNAL });
+  const robots = await crawlRecording({ "https://example.com/robots.txt": away });
+  assert.deepEqual(robots.elsewhere, []);
+  assert.match(robots.error.message, /redirects to another site/);
+
+  const sitemap = await crawlRecording({ "https://example.com/sitemap.xml": away });
+  assert.deepEqual(sitemap.elsewhere, []);
+  assert.match(sitemap.error.message, /redirects to another host/);
+});
+
+test("same site only: a link to another port of the same host is not probed", async () => {
+  const { elsewhere } = await crawlRecording(
+    oneSitemapRoutes({ "https://example.com/": html({ links: ["https://example.com:8443/admin"] }) }),
+  );
+  assert.deepEqual(elsewhere, []);
+});
+
+test("same site only: a sitemap host the person names with --sitemap is read, its other hosts are not", async () => {
+  const cdn = "https://cdn.example.net/sitemap.xml";
+  const { report, elsewhere } = await crawlRecording(
+    {
+      ...oneSitemapRoutes({ "https://example.com/": html() }),
+      [cdn]: indexOf("https://cdn.example.net/pages.xml", INTERNAL),
+      "https://cdn.example.net/pages.xml": urlsetOf("https://example.com/", "https://cdn.example.net/page"),
+    },
+    { sitemap: cdn },
+  );
+  assert.deepEqual(elsewhere, [cdn, "https://cdn.example.net/pages.xml"]);
+  assert.equal(report.pages.length, 1);
+});
