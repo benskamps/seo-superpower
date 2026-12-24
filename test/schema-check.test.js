@@ -67,8 +67,11 @@ test("schema-check: flags missing required fields for Article and FAQPage", () =
       description: "No headline here",
     }),
   );
-  assert.equal(res1.valid, false);
-  assert.ok(res1.errors.some((err) => err.includes("headline")));
+  // Google's Article docs list no required properties; headline is recommended,
+  // so a missing headline is a warning (gov.uk's NewsArticle uses "name").
+  assert.equal(res1.valid, true);
+  assert.ok(!res1.errors.some((err) => err.includes("headline")));
+  assert.ok(res1.warnings.some((w) => w.includes("headline")));
 
   // FAQPage missing mainEntity
   const res2 = validateJsonLd(
@@ -249,7 +252,7 @@ test("schema-check: CLI exits 1 for warnings (missing recommended fields)", () =
 test("schema-check: CLI exits 2 for errors (invalid syntax or missing required)", () => {
   const errJson = JSON.stringify({
     "@context": "https://schema.org",
-    "@type": "Article",
+    "@type": "FAQPage", // missing required mainEntity
   });
   let exitCode = 0;
   try {
@@ -353,3 +356,71 @@ test("schema-check: CLI exits 2 when --json or --url flag is missing argument", 
   assert.ok(stderrUrl.includes("--url requires a URL"));
 });
 
+test("schema-check: WebSite with name+url passes cleanly without deprecated potentialAction warning", () => {
+  const res = validateJsonLd(
+    JSON.stringify({
+      "@context": "https://schema.org",
+      "@type": "WebSite",
+      name: "Brokenbranch",
+      url: "https://www.brokenbranch.dev/",
+    }),
+  );
+  assert.equal(res.valid, true);
+  assert.equal(res.errors.length, 0);
+  assert.equal(res.warnings.length, 0);
+});
+
+test("schema-check: validates ProfilePage required mainEntity and recommended dates", () => {
+  const missingMain = validateJsonLd(
+    JSON.stringify({
+      "@context": "https://schema.org",
+      "@type": "ProfilePage",
+    }),
+  );
+  assert.equal(missingMain.valid, false);
+  assert.ok(missingMain.errors.some((e) => e.includes("mainEntity")));
+
+  const valid = validateJsonLd(
+    JSON.stringify({
+      "@context": "https://schema.org",
+      "@type": "ProfilePage",
+      mainEntity: { "@type": "Person", name: "Ben" },
+      dateCreated: "2026-01-01",
+      dateModified: "2026-11-01",
+    }),
+  );
+  assert.equal(valid.valid, true);
+  assert.equal(valid.warnings.length, 0);
+});
+
+test("schema-check: validates SoftwareApplication required name and recommended fields", () => {
+  const missingName = validateJsonLd(
+    JSON.stringify({
+      "@context": "https://schema.org",
+      "@type": "SoftwareApplication",
+    }),
+  );
+  assert.equal(missingName.valid, false);
+  assert.ok(missingName.errors.some((e) => e.includes("name")));
+
+  const valid = validateJsonLd(
+    JSON.stringify({
+      "@context": "https://schema.org",
+      "@type": "SoftwareApplication",
+      name: "SEO Superpower",
+      applicationCategory: "DeveloperApplication",
+      operatingSystem: "Cross-platform",
+      offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
+    }),
+  );
+  assert.equal(valid.valid, true);
+  assert.equal(valid.warnings.length, 0);
+});
+
+
+test("schema-check: an empty object counts as missing (parity with schema-quick.py and the MCP server)", () => {
+  const res = validateJsonLd(
+    JSON.stringify({ "@context": "https://schema.org", "@type": "Article", headline: "x", author: {} }),
+  );
+  assert.ok(res.warnings.some((w) => w.includes("author")), JSON.stringify(res.warnings));
+});

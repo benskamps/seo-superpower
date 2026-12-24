@@ -16,7 +16,7 @@ into an inline check Claude Code can run on demand.
 | `validate_jsonld`          | Parse + validate a JSON-LD string. Returns errors, warnings, `@type`, expanded form. |
 | `extract_schema_from_html` | Extract every structured-data syntax from HTML (or fetch the URL first).      |
 | `validate_url_schema`      | Convenience: fetch URL, extract JSON-LD blocks, validate each, summarize.     |
-| `check_required_fields`    | Score a parsed JSON-LD dict against Google rich-result rules for 9 types.    |
+| `check_required_fields`    | Score a parsed JSON-LD dict against Google rich-result rules for 11 types (Article, BlogPosting and NewsArticle share one rule set).    |
 
 ## Setup
 
@@ -63,7 +63,7 @@ The plugin's `.mcp.json` already references this server. Flip
 `check_required_fields` and the per-type checks inside `validate_jsonld` know
 about the following Google rich-result types:
 
-- `Article` (required: `headline`)
+- `Article`, `BlogPosting`, `NewsArticle` (no required fields per Google; `headline`, `image`, dates and `author` are recommended)
 - `Product` (required: `name`; needs at-least-one of `review` / `aggregateRating` / `offers`)
 - `FAQPage` (required: `mainEntity`)
 - `HowTo` (required: `name`, `step`)

@@ -61,8 +61,11 @@ class TestSchemaQuick(unittest.TestCase):
             "description": "Missing headline",
         }
         res_article = sq.validate_json_ld(json.dumps(payload_article))
-        self.assertFalse(res_article["valid"])
-        self.assertTrue(any("headline" in err for err in res_article["errors"]))
+        # Google's Article docs list no required properties; headline is only
+        # recommended, so its absence is a warning, not an error.
+        self.assertTrue(res_article["valid"])
+        self.assertFalse(any("headline" in err for err in res_article["errors"]))
+        self.assertTrue(any("headline" in w for w in res_article["warnings"]))
 
         # FAQPage without mainEntity
         payload_faq = {
@@ -217,7 +220,7 @@ class TestSchemaQuick(unittest.TestCase):
         # Errors (missing required field) -> exit 2
         err_json = json.dumps({
             "@context": "https://schema.org",
-            "@type": "Article",
+            "@type": "FAQPage",  # missing required mainEntity
         })
         proc2 = subprocess.run([sys.executable, script_path, "--json", err_json], capture_output=True, text=True)
         self.assertEqual(proc2.returncode, 2)
@@ -255,6 +258,37 @@ class TestSchemaQuick(unittest.TestCase):
         rendered = sq.render_human(res)
         self.assertIn("Schema Validation Result: CLEAN", rendered)
         self.assertIn("Schema Types Detected: Article", rendered)
+
+    def test_website_no_deprecated_potential_action_warning(self):
+        payload = {
+            "@context": "https://schema.org",
+            "@type": "WebSite",
+            "name": "Brokenbranch",
+            "url": "https://www.brokenbranch.dev/",
+        }
+        res = sq.validate_json_ld(json.dumps(payload))
+        self.assertTrue(res["valid"])
+        self.assertEqual(len(res["errors"]), 0)
+        self.assertEqual(len(res["warnings"]), 0)
+
+    def test_profile_page_and_software_application(self):
+        res_bad = sq.validate_json_ld(json.dumps({
+            "@context": "https://schema.org",
+            "@type": "ProfilePage",
+        }))
+        self.assertFalse(res_bad["valid"])
+        self.assertTrue(any("mainEntity" in e for e in res_bad["errors"]))
+
+        res_ok = sq.validate_json_ld(json.dumps({
+            "@context": "https://schema.org",
+            "@type": "SoftwareApplication",
+            "name": "SEO Superpower",
+            "applicationCategory": "DeveloperApplication",
+            "operatingSystem": "Cross-platform",
+            "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
+        }))
+        self.assertTrue(res_ok["valid"])
+        self.assertEqual(len(res_ok["warnings"]), 0)
 
 
 if __name__ == "__main__":

@@ -39,7 +39,7 @@ This file is the enrichment artifact for `SKILL.md`. Every numbered citation in 
 
 ### Type-specific properties
 - **TouristTrip key properties: `name`, `itinerary`, `offers`, `provider`, `touristType`, `arrivalTime`, `departureTime`** [5] — **Supported** (direct from schema.org).
-- **Article required: `headline`, `datePublished`, `author`, `image`** (recommended: `dateModified`, `publisher`, `mainEntityOfPage`) [6] — **Supported**.
+- **Article has no required properties; recommended: `headline`, `image`, `datePublished`, `dateModified`, `author` (with `author.name`, `author.url`)** [6] — **Supported** (re-read 2026-12-01; this line previously listed four of them as required, which the source does not say). Still populate every recommended field the page actually has: they drive eligibility and AI citations. `scripts/schema-check.js` and `schema-quick.py` warn, not error, on a missing `headline`.
 - **Product + Offer required: `name`, `image`, `offers` with `price`, `priceCurrency`, `availability`** [7] — **Supported**.
 
 ### Validators

@@ -110,6 +110,17 @@ test("groupForAgent: falls back to the wildcard when the agent is unnamed", () =
   assert.deepEqual(g.agents, ["*"]);
 });
 
+test("groupForAgent: repeated groups for the same agent are merged (RFC 9309 2.2.1)", () => {
+  const { groups } = parseRobots(
+    "User-agent: *\nDisallow: /a\n\nUser-agent: GPTBot\nDisallow: /b\n\nUser-agent: *\nDisallow: /c\n\nUser-agent: gptbot\nDisallow: /d",
+  );
+  const star = groupForAgent(groups, "SomeOtherBot");
+  assert.deepEqual(star.rules.map((r) => r.path), ["/a", "/c"]);
+  const gpt = groupForAgent(groups, "GPTBot");
+  assert.deepEqual(gpt.rules.map((r) => r.path), ["/b", "/d"]);
+  assert.equal(isAllowed(groups, "SomeOtherBot", "/c/page"), false, "the second * block was ignored");
+});
+
 test("groupForAgent: returns null when the file has no groups", () => {
   assert.equal(groupForAgent([], "GPTBot"), null);
 });
